@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#3390ec">
+  <title>Gift Offer Desk</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/theme.js"></script>
+</head>
+<body>
+  <!-- Login / signup -->
+  <section id="auth" class="auth hidden">
+    <div class="auth-card">
+      <div class="auth-logo" id="auth-logo"></div>
+      <h1>Gift Offer Desk</h1>
+      <p class="muted">Automated purchase offers for Telegram collectible gifts</p>
+      <div class="seg" role="tablist">
+        <button class="seg-btn active" data-auth-tab="login" role="tab">Log in</button>
+        <button class="seg-btn" data-auth-tab="signup" role="tab">Sign up</button>
+      </div>
+      <form id="auth-form" autocomplete="on">
+        <div class="field"><input name="username" id="f-user" required autocomplete="username" placeholder=" "><label for="f-user">Username</label></div>
+        <div class="field"><input name="password" id="f-pass" type="password" required autocomplete="current-password" placeholder=" "><label for="f-pass">Password</label></div>
+        <button class="btn primary big" type="submit" id="auth-submit">Log in</button>
+        <p id="auth-msg" class="msg" role="alert"></p>
+      </form>
+    </div>
+  </section>
+
+  <!-- App shell -->
+  <section id="app" class="shell hidden">
+    <div class="scrim" id="scrim"></div>
+    <aside class="side" id="side">
+      <div class="side-head">
+        <div class="avatar lg" id="me-avatar"></div>
+        <div class="side-me">
+          <div class="side-name" id="me-name"></div>
+          <div class="side-role" id="me-role"></div>
+        </div>
+      </div>
+      <nav id="nav" aria-label="Main"></nav>
+      <div class="side-foot" id="side-foot"></div>
+    </aside>
+    <main>
+      <header class="topbar">
+        <button class="icon-btn menu-btn" id="menu-btn" aria-label="Open menu"></button>
+        <div class="topbar-title">
+          <h2 id="page-title">Overview</h2>
+          <div class="topbar-sub" id="page-sub"></div>
+        </div>
+        <div class="scope">
+          <select id="scope-account" aria-label="Account"></select>
+          <select id="scope-mode" aria-label="Statistics mode">
+            <option value="live">Live</option>
+            <option value="dry">Dry run</option>
+          </select>
+        </div>
+      </header>
+      <div id="view" class="view"></div>
+    </main>
+  </section>
+
+  <div id="dialog-root"></div>
+  <div id="toast" class="toast hidden" role="status"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
