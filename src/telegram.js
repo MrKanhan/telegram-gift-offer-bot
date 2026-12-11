@@ -29,12 +29,13 @@ class TgSession extends EventEmitter {
     this.accountId = accountId;
     this.client = null;
     this.state = 'stopped';
-    this.prompt = null;        // { kind, message, resolve, reject }
+    this.prompt = null;        // { kind, message, reject } while waiting for login input
     this.lastError = null;
     this.me = null;
     this.balance = null;
-    this.floodUntil = 0;
+    this.floodUntil = Number(this.account()?.flood_until || 0);
     this.options = {};
+    this.nonInteractive = false; // cron runs must never wait for a login code
   }
 
   account() {
@@ -82,11 +83,13 @@ class TgSession extends EventEmitter {
       }));
     } catch (e) {
       this.lastError = e.message || String(e);
+      db.prepare('UPDATE accounts SET auth_error = ?, auth_prompt = NULL, auth_answer = NULL WHERE id = ?').run(this.lastError, this.accountId);
       log(this.accountId, 'error', `Login failed: ${this.lastError}`);
       await this.stop().catch(() => {});
       this.state = 'error';
       return;
     }
+    db.prepare('UPDATE accounts SET auth_error = NULL, auth_prompt = NULL, auth_answer = NULL WHERE id = ?').run(this.accountId);
 
     this.me = await this.invoke({ _: 'getMe' });
     const name = [this.me.first_name, this.me.last_name].filter(Boolean).join(' ');
@@ -99,24 +102,54 @@ class TgSession extends EventEmitter {
     this.emit('ready');
   }
 
+  /**
+   * Ask the dashboard user for login input. The prompt and the answer go
+   * through the database, so any web process can show it and accept the answer.
+   */
   _ask(kind, message) {
+    if (this.nonInteractive) {
+      return Promise.reject(new Error('Telegram needs a new login. Open Telegram accounts and click Connect.'));
+    }
+    db.prepare('UPDATE accounts SET auth_prompt = ?, auth_answer = NULL, auth_error = NULL WHERE id = ?')
+      .run(JSON.stringify({ kind, message }), this.accountId);
+    this.state = `waiting_${kind}`;
+    log(this.accountId, 'info', `Login needs ${kind.replace('_', ' ')}`);
     return new Promise((resolve, reject) => {
-      this.prompt = { kind, message, resolve, reject };
-      this.state = `waiting_${kind}`;
-      log(this.accountId, 'info', `Login needs ${kind.replace('_', ' ')}`);
+      const started = Date.now();
+      const timer = setInterval(() => {
+        const row = db.prepare('SELECT auth_answer FROM accounts WHERE id = ?').get(this.accountId);
+        if (row?.auth_answer != null) {
+          clearInterval(timer);
+          this.prompt = null;
+          this.state = 'starting';
+          db.prepare('UPDATE accounts SET auth_prompt = NULL, auth_answer = NULL WHERE id = ?').run(this.accountId);
+          resolve(String(row.auth_answer).trim());
+        } else if (Date.now() - started > 10 * 60e3) {
+          clearInterval(timer);
+          this.prompt = null;
+          reject(new Error('Login timed out: no answer within 10 minutes'));
+        }
+      }, 800);
+      this.prompt = { kind, message, reject: (e) => { clearInterval(timer); reject(e); } };
     });
   }
 
-  answer(value) {
-    const p = this.prompt;
-    if (!p) throw new Error('Telegram is not waiting for input');
-    this.prompt = null;
-    this.state = 'starting';
-    p.resolve(String(value).trim());
+  /** Submit login input from any process. */
+  static submitAnswer(accountId, value) {
+    const r = db.prepare('UPDATE accounts SET auth_answer = ? WHERE id = ? AND auth_prompt IS NOT NULL').run(String(value).trim(), accountId);
+    if (!r.changes) throw new Error('Telegram is not waiting for input');
+  }
+
+  static storedPrompt(acc) {
+    try { return acc.auth_prompt ? JSON.parse(acc.auth_prompt) : null; } catch { return null; }
   }
 
   async stop() {
-    if (this.prompt) { this.prompt.reject(new Error('Login cancelled')); this.prompt = null; }
+    if (this.prompt) {
+      this.prompt.reject(new Error('Login cancelled'));
+      this.prompt = null;
+      db.prepare('UPDATE accounts SET auth_prompt = NULL, auth_answer = NULL WHERE id = ?').run(this.accountId);
+    }
     const c = this.client;
     this.client = null;
     this.state = 'stopped';
@@ -141,6 +174,7 @@ class TgSession extends EventEmitter {
       const secs = floodSeconds(e);
       if (secs > 0) {
         this.floodUntil = Math.max(this.floodUntil, Date.now() + (secs + 5) * 1000);
+        db.prepare('UPDATE accounts SET flood_until = ? WHERE id = ?').run(this.floodUntil, this.accountId);
         log(this.accountId, 'warn', `Telegram flood limit: pausing ${secs}s (${query._})`);
       }
       throw e;
@@ -154,6 +188,7 @@ class TgSession extends EventEmitter {
       const v = await this.invoke({ _: 'getOption', name }).catch(() => null);
       if (v && 'value' in v) this.options[name] = Number(v.value);
     }
+    require('./db').setState(`options:${this.accountId}`, JSON.stringify(this.options));
   }
 
   async refreshBalance() {
@@ -201,15 +236,28 @@ class TgSession extends EventEmitter {
     }
   }
 
-  publicState() {
+  publicState(onDemand = false) {
+    const acc = this.account() || {};
+    const prompt = TgSession.storedPrompt(acc);
+    const floodUntil = Math.max(this.floodUntil, Number(acc.flood_until || 0));
+    let state = this.state;
+    // In cron mode the session is opened only when needed; an authorized
+    // account counts as connected.
+    if (onDemand && acc.auth_state === 'authorized' && ['stopped', 'ready'].includes(state)) state = 'ready';
+    if (prompt) state = `waiting_${prompt.kind}`;
+    let options = this.options;
+    if (!Object.keys(options).length) {
+      try { options = JSON.parse(require('./db').getState(`options:${this.accountId}`) || '{}'); } catch { options = {}; }
+    }
     return {
-      state: this.state,
-      prompt: this.prompt ? { kind: this.prompt.kind, message: this.prompt.message } : null,
-      error: this.lastError,
+      state,
+      onDemand,
+      prompt,
+      error: acc.auth_error || this.lastError,
       me: this.me ? { id: this.me.id, name: [this.me.first_name, this.me.last_name].filter(Boolean).join(' ') } : null,
-      balance: this.balance,
-      floodUntil: this.floodUntil > Date.now() ? this.floodUntil : null,
-      options: this.options,
+      balance: this.balance ?? acc.star_balance ?? null,
+      floodUntil: floodUntil > Date.now() ? floodUntil : null,
+      options,
     };
   }
 }

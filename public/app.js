@@ -54,6 +54,14 @@ const has = (p) => S.perms.includes(p);
 const usd = (cents) => (cents == null ? '—' : `${cents < 0 ? '−' : ''}$${(Math.abs(cents) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`);
 const int = (n) => (n == null ? '—' : Number(n).toLocaleString());
 const when = (ts) => (ts ? new Date(ts).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—');
+function ago(ts) {
+  if (!ts) return 'never';
+  const m = Math.round((Date.now() - ts) / 60000);
+  if (m < 1) return 'just now';
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  return h < 48 ? `${h} h ago` : `${Math.round(h / 24)} days ago`;
+}
 function shortTime(ts) {
   if (!ts) return '';
   const d = new Date(ts); const now = new Date();
@@ -355,6 +363,7 @@ async function renderOverview(view) {
   for (const a of accs) {
     const min = a.telegram.options?.gift_resale_star_count_min;
     if (min && a.settings.priceStars < min) banners.push(banner('danger', 'warn', `<b>${esc(a.label)}</b>: Telegram's minimum offer is <b>${min} Stars</b> but your price is ${a.settings.priceStars}. No offers can be sent.`));
+    if (a.engine.cronStale) banners.push(banner('danger', 'clock', `<b>${esc(a.label)}</b>: the engine is on but the cron job has not run ${a.engine.lastRunAt ? 'since ' + esc(ago(a.engine.lastRunAt)) : 'yet'}. Check the cron job in cPanel (README → Cron mode on cPanel).`));
     if (a.engine.running && a.engine.status === 'waiting_stars') banners.push(banner('warn', 'star', `<b>${esc(a.label)}</b> is waiting for Stars: ${esc(a.engine.detail)}`));
   }
 
@@ -406,6 +415,7 @@ function engineCard(a) {
       <dt>Can afford</dt><dd>${int(b.offersAffordable)} offer(s) × ${s.priceStars}</dd>
       <dt>Targets queued</dt><dd>${int(e.queue)} · ${int(e.scanCollections)} collections</dd>
       <dt>Next offer</dt><dd>${e.nextSendAt ? when(e.nextSendAt) : '—'}</dd>
+      ${e.mode === 'cron' ? `<dt>Last cron run</dt><dd class="${e.cronStale ? 'neg' : ''}">${esc(ago(e.lastRunAt))}</dd>` : ''}
     </dl>
     <div class="row small muted" style="justify-content:space-between"><span>Today</span><span>${int(e.sentToday)} / ${int(s.dailyLimit)}</span></div>
     <div class="meter"><i style="width:${pct}%"></i></div>
@@ -710,7 +720,7 @@ function accountCard(a) {
       ${icon('key')}<div class="grow" style="min-width:200px">${esc(t.prompt.message)}</div>
       <input name="value" type="${t.prompt.kind === 'password' ? 'password' : 'text'}" autocomplete="one-time-code" required autofocus style="width:180px" aria-label="${esc(t.prompt.kind)}">
       <button class="btn primary small">Submit</button></form>` : '';
-  const statusText = t.state === 'ready' ? (a.engine.running ? engineLine(a.engine) : 'online · engine stopped') : t.prompt ? 'waiting for login' : t.state === 'starting' ? 'connecting…' : 'offline';
+  const statusText = t.state === 'ready' ? (a.engine.running ? engineLine(a.engine) : `${t.onDemand ? 'connected' : 'online'} · engine stopped`) : t.prompt ? 'waiting for login' : t.state === 'starting' ? 'connecting…' : 'offline';
   return `<div class="card flush">
     <div style="padding:16px">
       <div class="profile">${avatar(a.tg_name || a.label, a.id, 'xl')}
@@ -724,6 +734,7 @@ function accountCard(a) {
         <dt>Telegram name</dt><dd>${esc(a.tg_name || '—')}</dd>
         <dt>Phone</dt><dd>${esc(a.phone)}</dd>
         <dt>Owner</dt><dd>${esc(a.owner)}</dd>
+        <dt>Run mode</dt><dd>${a.mode === 'cron' ? `cron job · last run ${esc(ago(a.engine.lastRunAt))}` : 'always-on worker'}</dd>
         ${a.auth_state === 'authorized' ? `<dt>Star balance</dt><dd><span class="star-ico">★</span> ${int(a.engine.budget.balance)}</dd>
         <dt>Stars held by Telegram</dt><dd>${{ telegram: 'yes', none: 'no, bot reserves', unknown: 'not known yet' }[a.escrow_mode]}</dd>
         ${t.options?.gift_resale_star_count_min ? `<dt>Telegram minimum offer</dt><dd>${t.options.gift_resale_star_count_min} ★</dd>` : ''}` : ''}
@@ -733,7 +744,7 @@ function accountCard(a) {
           ? `<button class="btn danger" data-engine="stop" data-id="${a.id}">${icon('stop', 'sm')} Stop engine</button>`
           : `<button class="btn primary" data-engine="start" data-id="${a.id}">${icon('play', 'sm')} Start engine</button>`) : ''}
         ${canAuth ? (t.state === 'ready'
-          ? `<button class="btn" data-acc-action="disconnect" data-id="${a.id}">Disconnect</button>
+          ? `${t.onDemand ? '' : `<button class="btn" data-acc-action="disconnect" data-id="${a.id}">Disconnect</button>`}
              <button class="btn" data-acc-action="logout" data-id="${a.id}">Log out of Telegram</button>`
           : (!t.prompt && t.state !== 'starting' ? `<button class="btn primary" data-acc-action="connect" data-id="${a.id}">${icon('phone', 'sm')} Connect</button>` : '')) : ''}
         ${a.access.owner || has('accounts.all') ? `<button class="btn danger" data-acc-action="delete" data-id="${a.id}">Delete</button>` : ''}

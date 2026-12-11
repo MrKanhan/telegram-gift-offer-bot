@@ -180,11 +180,15 @@ Complete these before turning dry run off.
 
 | Variable | Default | Description |
 |---|---|---|
-| `PORT` | `3000` | HTTP port |
+| `RUN_MODE` | `worker` | `worker`: one always-on process (pm2, VPS, desktop). `cron`: shared hosting, where a cron job does the background work. See [Deployment](#deployment). |
+| `PORT` | `3000` | HTTP port. Passenger (cPanel) sets this itself. |
 | `HOST` | `127.0.0.1` | Bind address. Use `0.0.0.0` only behind a TLS reverse proxy. |
 | `DATA_DIR` | `%LOCALAPPDATA%\gift-offer-desk` on Windows, `./data` elsewhere | Database, session secret and TDLib sessions |
-| `COOKIE_SECURE` | unset | Set to `1` when served over HTTPS |
-| `TRUST_PROXY` | unset | Set to `1` behind a reverse proxy |
+| `COOKIE_SECURE` | `0` | Set to `1` when served over HTTPS |
+| `TRUST_PROXY` | `0` | Set to `1` behind a reverse proxy (always on cPanel) |
+| `CRON_MAX_SECONDS` | `240` | Cron mode only: how long one `src/cron.js` run may work before it exits |
+
+Variables can be set in the environment or in a `.env` file in the project root (copy `.env.example`). Real environment variables take precedence over `.env`.
 
 ### Engine settings
 
@@ -227,15 +231,77 @@ Operators see their own Telegram accounts plus any shared with them. Sharing is 
 
 ## Deployment
 
-### Run as a service (pm2)
+The app runs in one of two modes. Both use the same code, database and dashboard.
+
+| | **Worker mode** (`RUN_MODE=worker`, default) | **Cron mode** (`RUN_MODE=cron`) |
+|---|---|---|
+| Where | VPS, home server, desktop, any host where a Node process can stay up | cPanel / shared hosting (Passenger), where processes are stopped when idle |
+| Background work | Inside the web process, continuously | `node src/cron.js`, started by a cron job every 5 minutes |
+| Telegram connection | Stays open | Opened for each cron run and for dashboard actions, then closed |
+| Offer pacing | To the second | To the cron interval (each run sends what is due, then exits) |
+| Process manager | pm2 (`ecosystem.config.js`) | None; cPanel's *Setup Node.js App* plus *Cron Jobs* |
+
+```mermaid
+flowchart LR
+  subgraph Worker mode
+    P[pm2] --> S1[server.js<br/>dashboard + engine + TDLib]
+  end
+  subgraph Cron mode
+    PS[Passenger] --> S2[app.js → server.js<br/>dashboard only]
+    C[cron every 5 min] --> W[cron.js<br/>track · sync · scan · send]
+    S2 <-->|SQLite locks| W
+  end
+```
+
+In cron mode, the web app and the cron job coordinate through locks in SQLite. When you open a page that needs Telegram (Stars history, *Check gift*, connecting an account), the cron run hands the session over within a few seconds and picks up again on its next run.
+
+### Worker mode with pm2
 
 ```bash
 npm install -g pm2
-pm2 start src/server.js --name gift-offer-desk
+pm2 start ecosystem.config.js
 pm2 save
+pm2 startup          # Linux: prints the command that restores pm2 after a reboot
 ```
 
-On Windows, `pm2-windows-startup` restores it after a reboot. Engines that were running resume on their own.
+On Windows, `pm2-windows-startup` restores it after a reboot. Engines that were running resume on their own. Without pm2, `npm start` runs the same thing in the foreground.
+
+### Cron mode on cPanel shared hosting
+
+Your host must offer **Setup Node.js App** (CloudLinux / Passenger) with Node 20 or newer, and **Cron Jobs**. TDLib is a native library, so the server must be Linux x64 or arm64.
+
+1. **Upload the code.** Put the project in a folder *outside* `public_html`, for example `/home/USER/gift-offer-desk`. Upload with Git™ Version Control or File Manager; do not upload `node_modules`.
+2. **Create the data folder** outside `public_html` as well, for example `/home/USER/gift-offer-data`.
+3. **Create `.env`.** Copy `.env.example` to `.env` and set:
+   ```ini
+   RUN_MODE=cron
+   DATA_DIR=/home/USER/gift-offer-data
+   TRUST_PROXY=1
+   COOKIE_SECURE=1
+   ```
+4. **Create the app.** In **Setup Node.js App → Create application**:
+   - Node.js version: 20 or newer
+   - Application mode: Production
+   - Application root: `gift-offer-desk`
+   - Application URL: the domain or subdomain you want
+   - Application startup file: `app.js`
+
+   Click **Create**, then **Run NPM Install**, then **Restart**.
+5. **Add the cron job.** In **Cron Jobs**, add a job that runs every 5 minutes (`*/5 * * * *`). The *Setup Node.js App* page shows the path of the app's Node binary in the command it suggests for entering the virtual environment. Use that binary:
+   ```bash
+   cd /home/USER/gift-offer-desk && /home/USER/nodevenv/gift-offer-desk/22/bin/node src/cron.js >> /home/USER/gift-offer-data/cron.log 2>&1
+   ```
+6. **Open the site**, sign up (the first account becomes admin), connect your Telegram account and start the engine, as in [Quick start](#quick-start).
+
+The **Overview** page shows *Last cron run*. If the cron job stops running for more than 20 minutes while an engine is on, a red banner on the dashboard says so.
+
+**Shared hosting limits to know about:**
+
+- **Memory.** TDLib needs about 150–300 MB per open session. If your plan's memory limit (LVE) is low, connect one Telegram account at a time.
+- **Outbound connections.** Some hosts block outgoing connections on non-web ports. TDLib must reach Telegram's servers; if *Connect* times out, ask your host.
+- **Cron frequency.** Some hosts allow cron jobs no more often than every 15 minutes. That still works: each run sends the offers that are due, so the daily total is unchanged, but offers arrive in small batches.
+- **Run time.** If the host kills long-running cron processes, lower `CRON_MAX_SECONDS` (for example to `120`).
+- **Login.** The login code step works from the dashboard as usual. It may take a few seconds longer while the cron run hands over the session.
 
 ### Expose to a team
 
@@ -257,13 +323,19 @@ Back up `DATA_DIR`. It holds the SQLite database and the TDLib session folders. 
 
 ```
 gift-offer-desk/
+├── app.js               # Startup file for cPanel / Passenger
+├── ecosystem.config.js  # pm2 config (worker mode)
+├── .env.example         # Environment template
 ├── src/
 │   ├── server.js      # Express app, auth, roles, REST API, sessions
-│   ├── manager.js     # One TDLib session + engine per Telegram account
+│   ├── cron.js        # Cron-mode worker: one bounded run, then exit
+│   ├── manager.js     # TDLib sessions + engines per account (always-on or on demand)
 │   ├── telegram.js    # TDLib client wrapper: login flow, flood control, Star balance
 │   ├── engine.js      # Discovery, pacing, budget, sending, status tracking
 │   ├── gifts.js       # Gift eligibility rules, collection catalog sync
+│   ├── lock.js        # Cross-process locks in SQLite (web app ↔ cron)
 │   ├── config.js      # Permissions, role presets, default settings
+│   ├── env.js         # .env loader and run mode
 │   └── db.js          # SQLite schema and logging
 ├── public/
 │   ├── index.html     # App shell
@@ -323,6 +395,9 @@ All endpoints are JSON and need a session cookie. Mutating requests must send `C
 | **Price below minimum** banner | Telegram's `gift_resale_star_count_min` is above your price. |
 | No targets found | Lower *Collection floor filter*, enable more collections, or run *Sync all*. |
 | Values look 100× off | Adjust *Value units per USD* (see the first-run checklist). |
+| "the cron job has not run" banner | Cron mode: check the cron command path and `cron.log`. Run the command by hand over SSH to see errors. |
+| "The background cron job is using this Telegram account" | Cron mode: a run is busy with that account. Try again in a few seconds. |
+| Account shows **logged out** in cron mode | The Telegram session was revoked (for example from *Active sessions* in the app). Click **Connect** and log in again. |
 
 ## References
 

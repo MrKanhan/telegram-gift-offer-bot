@@ -99,7 +99,18 @@ async function syncOneCollection(session, prefix, settings) {
  * Refresh the collection catalog: seed names, any collections discoverable
  * from Telegram's available gifts, and every collection already stored.
  */
-async function syncCollections(session, settings, { onlyStale = false } = {}) {
+/**
+ * Options:
+ *  onlyStale     skip collections synced in the last 12 hours
+ *  syncedBefore  skip collections synced at or after this time (lets a sync
+ *                resume across several short cron runs)
+ *  deadline      stop (incomplete) at this time
+ *  shouldYield   stop (incomplete) when this returns true
+ * Returns { ok, bad, complete }.
+ */
+async function syncCollections(session, settings, { onlyStale = false, syncedBefore = null, deadline = Infinity, shouldYield = () => false } = {}) {
+  const outOfTime = () => Date.now() >= deadline || shouldYield();
+  const skipAfter = syncedBefore ?? (onlyStale ? Date.now() - 12 * 3600e3 : Infinity);
   const prefixes = new Set(SEED_COLLECTIONS);
   for (const r of db.prepare('SELECT prefix FROM collections').all()) prefixes.add(r.prefix);
 
@@ -107,6 +118,7 @@ async function syncCollections(session, settings, { onlyStale = false } = {}) {
   try {
     const avail = await session.invoke({ _: 'getAvailableGifts' });
     for (const a of avail.gifts || []) {
+      if (outOfTime()) break;
       if (!a.resale_count) continue;
       const known = db.prepare('SELECT 1 FROM collections WHERE regular_gift_id = ?').get(String(a.gift.id));
       if (known) continue;
@@ -125,17 +137,21 @@ async function syncCollections(session, settings, { onlyStale = false } = {}) {
     log(session.accountId, 'warn', `Could not list available gifts: ${e.message}`);
   }
 
-  let ok = 0; let bad = 0;
+  let ok = 0; let bad = 0; let complete = true;
   for (const prefix of prefixes) {
     const existing = db.prepare('SELECT * FROM collections WHERE prefix = ?').get(prefix);
     if (existing && !existing.valid) continue;
-    if (onlyStale && existing?.last_synced && Date.now() - existing.last_synced < 12 * 3600e3) continue;
-    if (session.flooded) await sleep(session.floodUntil - Date.now());
+    if (existing?.last_synced && existing.last_synced >= skipAfter) continue;
+    if (outOfTime()) { complete = false; break; }
+    if (session.flooded) {
+      if (session.floodUntil > deadline) { complete = false; break; }
+      await sleep(session.floodUntil - Date.now());
+    }
     try {
       await syncOneCollection(session, prefix, settings);
       ok++;
     } catch (e) {
-      if (floodSeconds(e)) { await sleep(session.floodUntil - Date.now()); continue; }
+      if (floodSeconds(e)) { complete = false; if (session.floodUntil > deadline) break; await sleep(session.floodUntil - Date.now()); continue; }
       bad++;
       db.prepare(`INSERT INTO collections (prefix, valid, enabled, note, last_synced) VALUES (?, 0, 0, ?, ?)
         ON CONFLICT(prefix) DO UPDATE SET valid=0, enabled=0, note=excluded.note, last_synced=excluded.last_synced`)
@@ -143,8 +159,10 @@ async function syncCollections(session, settings, { onlyStale = false } = {}) {
     }
     await sleep(jitter(2000));
   }
-  log(session.accountId, 'info', `Collection sync done: ${ok} ok, ${bad} not found`);
-  return { ok, bad };
+  log(session.accountId, 'info', complete
+    ? `Collection sync done: ${ok} ok, ${bad} not found`
+    : `Collection sync paused: ${ok} ok, ${bad} not found so far (continues next run)`);
+  return { ok, bad, complete };
 }
 
 module.exports = { evaluateGift, saveGift, markGiftIneligible, syncCollections, syncOneCollection, valueCents, prefixOf, sleep, jitter };

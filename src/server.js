@@ -6,14 +6,17 @@ const express = require('express');
 const session = require('express-session');
 const bcrypt = require('bcryptjs');
 const { rateLimit } = require('express-rate-limit');
-const { db, log, DATA_DIR } = require('./db');
+const { db, log, DATA_DIR, setState } = require('./db');
 const { PERMISSIONS, ROLE_PRESETS, DEFAULT_SETTINGS, ALLOWED_DURATIONS_H, normalizeSettings } = require('./config');
 const manager = require('./manager');
+const { TgSession } = require('./telegram');
 const { evaluateGift, saveGift, syncCollections, syncOneCollection } = require('./gifts');
 const { startOfDay } = require('./engine');
 
-const PORT = Number(process.env.PORT || 3000);
+// Passenger (cPanel) may hand over a socket path instead of a port number.
+const PORT = /^\d+$/.test(String(process.env.PORT || '')) ? Number(process.env.PORT) : (process.env.PORT || 3000);
 const HOST = process.env.HOST || '127.0.0.1';
+const flag = (v) => ['1', 'true', 'yes', 'on'].includes(String(v || '').toLowerCase());
 
 // ---------------------------------------------------------------- sessions
 function sessionSecret() {
@@ -40,7 +43,7 @@ class SqliteStore extends session.Store {
 setInterval(() => db.prepare('DELETE FROM web_sessions WHERE expires < ?').run(Date.now()), 3600e3).unref();
 
 const app = express();
-if (process.env.TRUST_PROXY) app.set('trust proxy', 1);
+if (flag(process.env.TRUST_PROXY)) app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.set({
@@ -59,7 +62,7 @@ app.use(session({
   resave: false,
   saveUninitialized: false,
   rolling: true,
-  cookie: { httpOnly: true, sameSite: 'strict', secure: !!process.env.COOKIE_SECURE, maxAge: 7 * 86400e3 },
+  cookie: { httpOnly: true, sameSite: 'strict', secure: flag(process.env.COOKIE_SECURE), maxAge: 7 * 86400e3 },
 }));
 app.use(express.static(path.join(__dirname, '..', 'public'), { index: 'index.html' }));
 
@@ -200,7 +203,7 @@ function loadAccount(req, { control = false } = {}) {
   return acc;
 }
 function publicAccount(acc, u) {
-  const { session, engine } = manager.get(acc.id);
+  const { engine } = manager.get(acc.id);
   const owner = db.prepare('SELECT username FROM users WHERE id = ?').get(acc.owner_user_id);
   const access = accountAccess(u, acc);
   return {
@@ -209,8 +212,9 @@ function publicAccount(acc, u) {
     owner: owner?.username, access,
     settings: normalizeSettings(JSON.parse(acc.settings || '{}')),
     members: db.prepare('SELECT u.id, u.username, m.can_control FROM account_members m JOIN users u ON u.id = m.user_id WHERE m.account_id = ?').all(acc.id),
-    telegram: session.publicState(),
+    telegram: manager.telegramState(acc),
     engine: engine.publicState(),
+    mode: manager.CRON ? 'cron' : 'worker',
   };
 }
 
@@ -240,37 +244,33 @@ app.delete('/api/accounts/:id', requireAuth, h(async (req, res) => {
   res.json({ ok: true });
 }));
 
+const fresh = (id) => db.prepare('SELECT * FROM accounts WHERE id = ?').get(id);
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+
 app.post('/api/accounts/:id/connect', requireAuth, requirePerm('accounts.own'), h(async (req, res) => {
   const acc = loadAccount(req, { control: true });
-  const { session } = manager.get(acc.id);
-  if (session.state === 'error') session.state = 'stopped';
-  session.start().catch((e) => log(acc.id, 'error', `Connect failed: ${e.message}`));
-  await new Promise((r) => setTimeout(r, 1500));
-  res.json({ account: publicAccount(acc, req.user) });
+  manager.connect(acc.id);
+  await pause(2000);
+  res.json({ account: publicAccount(fresh(acc.id), req.user) });
 }));
 
 app.post('/api/accounts/:id/auth', requireAuth, requirePerm('accounts.own'), h(async (req, res) => {
   const acc = loadAccount(req, { control: true });
-  const { session } = manager.get(acc.id);
-  session.answer(String(req.body.value || ''));
-  await new Promise((r) => setTimeout(r, 2500));
-  res.json({ account: publicAccount(acc, req.user) });
+  try { TgSession.submitAnswer(acc.id, String(req.body.value || '')); } catch (e) { throw fail(400, e.message); }
+  await pause(3000);
+  res.json({ account: publicAccount(fresh(acc.id), req.user) });
 }));
 
 app.post('/api/accounts/:id/disconnect', requireAuth, requirePerm('accounts.own'), h(async (req, res) => {
   const acc = loadAccount(req, { control: true });
-  const { session, engine } = manager.get(acc.id);
-  engine.stop();
-  await session.stop();
-  res.json({ account: publicAccount(acc, req.user) });
+  await manager.disconnect(acc.id);
+  res.json({ account: publicAccount(fresh(acc.id), req.user) });
 }));
 
 app.post('/api/accounts/:id/logout', requireAuth, requirePerm('accounts.own'), h(async (req, res) => {
   const acc = loadAccount(req, { control: true });
-  const { session, engine } = manager.get(acc.id);
-  engine.stop();
-  await session.logout();
-  res.json({ account: publicAccount(db.prepare('SELECT * FROM accounts WHERE id = ?').get(acc.id), req.user) });
+  await manager.logout(acc.id);
+  res.json({ account: publicAccount(fresh(acc.id), req.user) });
 }));
 
 app.patch('/api/accounts/:id/settings', requireAuth, requirePerm('settings.edit'), h(async (req, res) => {
@@ -380,24 +380,26 @@ function describeTxType(t) {
 }
 app.get('/api/accounts/:id/transactions', requireAuth, requirePerm('dashboard.view'), h(async (req, res) => {
   const acc = loadAccount(req);
-  const { session } = manager.get(acc.id);
-  if (!session.ready || !session.me) throw fail(400, 'Connect this Telegram account to see its Star transactions');
+  if (acc.auth_state !== 'authorized') throw fail(400, 'Connect this Telegram account to see its Star transactions');
   const want = { in: 'Incoming', out: 'Outgoing' }[req.query.direction];
-  const query = (dirType) => session.invoke({
-    _: 'getStarTransactions',
-    owner_id: { _: 'messageSenderUser', user_id: session.me.id },
-    subscription_id: '',
-    direction: dirType ? { _: dirType } : null,
-    offset: String(req.query.offset || ''),
-    limit: Math.min(100, Math.max(1, Number(req.query.limit) || 25)),
+  const r = await manager.withSession(acc.id, async (session) => {
+    const query = (dirType) => session.invoke({
+      _: 'getStarTransactions',
+      owner_id: { _: 'messageSenderUser', user_id: session.me.id },
+      subscription_id: '',
+      direction: dirType ? { _: dirType } : null,
+      offset: String(req.query.offset || ''),
+      limit: Math.min(100, Math.max(1, Number(req.query.limit) || 25)),
+    });
+    // Newer TDLib names the filter transactionDirection*, older starTransactionDirection*.
+    const out = await query(want && `transactionDirection${want}`)
+      .catch((e) => (want ? query(`starTransactionDirection${want}`) : Promise.reject(e)))
+      .catch((e) => { throw fail(400, `Telegram: ${e.message}`); });
+    if (out.star_amount) session._setBalance(out.star_amount);
+    return out;
   });
-  // Newer TDLib names the filter transactionDirection*, older starTransactionDirection*.
-  const r = await query(want && `transactionDirection${want}`)
-    .catch((e) => (want ? query(`starTransactionDirection${want}`) : Promise.reject(e)))
-    .catch((e) => { throw fail(400, `Telegram: ${e.message}`); });
-  if (r.star_amount) session._setBalance(r.star_amount);
   res.json({
-    balance: Number(r.star_amount?.star_count ?? session.balance ?? 0),
+    balance: Number(r.star_amount?.star_count ?? fresh(acc.id).star_balance ?? 0),
     next_offset: r.next_offset || '',
     transactions: (r.transactions || []).map((t) => {
       const amt = Number(t.star_amount?.star_count || 0) + Number(t.star_amount?.nanostar_count || 0) / 1e9;
@@ -409,12 +411,12 @@ app.get('/api/accounts/:id/transactions', requireAuth, requirePerm('dashboard.vi
 }));
 
 // -------------------------------------------------------------- collections
-function readySession(req, accountId) {
+/** The account (with control access) whose Telegram session a tool will use. */
+function toolAccount(req, accountId) {
   req.params.id = accountId;
   const acc = loadAccount(req, { control: true });
-  const { session } = manager.get(acc.id);
-  if (!session.ready) throw fail(400, 'That Telegram account is not connected');
-  return { acc, session, settings: normalizeSettings(JSON.parse(acc.settings || '{}')) };
+  if (acc.auth_state !== 'authorized') throw fail(400, 'That Telegram account is not connected');
+  return { acc, settings: normalizeSettings(JSON.parse(acc.settings || '{}')) };
 }
 
 app.get('/api/collections', requireAuth, requirePerm('dashboard.view'), (req, res) => {
@@ -423,22 +425,30 @@ app.get('/api/collections', requireAuth, requirePerm('dashboard.view'), (req, re
 
 let syncRunning = false;
 app.post('/api/collections/sync', requireAuth, requirePerm('collections.manage'), h(async (req, res) => {
+  const { acc, settings } = toolAccount(req, req.body.accountId);
+  if (manager.CRON) {
+    // Long jobs belong to the cron worker; it resumes the sync across runs.
+    setState('sync_started_at', Date.now());
+    setState('sync_requested', '1');
+    log(acc.id, 'info', `${req.user.username} requested a full collection sync (runs in the next cron runs)`);
+    return res.json({ ok: true, message: 'Sync scheduled. The cron job will refresh collections over its next few runs.' });
+  }
   if (syncRunning) throw fail(409, 'A sync is already running');
-  const { session, settings } = readySession(req, req.body.accountId);
   syncRunning = true;
-  syncCollections(session, settings).catch((e) => log(session.accountId, 'error', `Sync failed: ${e.message}`)).finally(() => { syncRunning = false; });
+  manager.withSession(acc.id, (session) => syncCollections(session, settings))
+    .catch((e) => log(acc.id, 'error', `Sync failed: ${e.message}`))
+    .finally(() => { syncRunning = false; });
   res.json({ ok: true, message: 'Sync started; it takes a few minutes. Refresh the list to see progress.' });
 }));
 
 app.post('/api/collections', requireAuth, requirePerm('collections.manage'), h(async (req, res) => {
   const prefix = String(req.body.prefix || '').trim().replace(/-\d+$/, '').replace(/^https?:\/\/t\.me\/nft\//i, '');
   if (!/^[A-Za-z0-9]{2,64}$/.test(prefix)) throw fail(400, 'Use the gift name as in t.me/nft/<Name>-123, e.g. PlushPepe');
-  const { session, settings } = readySession(req, req.body.accountId);
-  try {
-    const row = await syncOneCollection(session, prefix, settings);
-    db.prepare('UPDATE collections SET enabled = 1 WHERE prefix = ?').run(prefix);
-    res.json({ collection: row });
-  } catch (e) { throw fail(400, `Telegram: ${e.message}`); }
+  const { acc, settings } = toolAccount(req, req.body.accountId);
+  const row = await manager.withSession(acc.id, (session) => syncOneCollection(session, prefix, settings)
+    .catch((e) => { throw fail(400, `Telegram: ${e.message}`); }));
+  db.prepare('UPDATE collections SET enabled = 1 WHERE prefix = ?').run(prefix);
+  res.json({ collection: row });
 }));
 
 app.patch('/api/collections/:id', requireAuth, requirePerm('collections.manage'), (req, res) => {
@@ -450,10 +460,12 @@ app.patch('/api/collections/:id', requireAuth, requirePerm('collections.manage')
 app.post('/api/tools/gift', requireAuth, requirePerm('dashboard.view'), h(async (req, res) => {
   const name = String(req.body.name || '').trim().replace(/^https?:\/\/t\.me\/nft\//i, '');
   if (!/^[A-Za-z0-9]+-\d+$/.test(name)) throw fail(400, 'Use a gift name like DeskCalendar-1350');
-  const { session, settings } = readySession(req, req.body.accountId);
-  const gift = await session.invoke({ _: 'getUpgradedGift', name }).catch((e) => { throw fail(400, `Telegram: ${e.message}`); });
-  const valueInfo = await session.invoke({ _: 'getUpgradedGiftValueInfo', name }).catch(() => null);
-  const ev = evaluateGift(gift, settings, session.me?.id);
+  const { acc, settings } = toolAccount(req, req.body.accountId);
+  const { gift, valueInfo, ev } = await manager.withSession(acc.id, async (session) => {
+    const g = await session.invoke({ _: 'getUpgradedGift', name }).catch((e) => { throw fail(400, `Telegram: ${e.message}`); });
+    const vi = await session.invoke({ _: 'getUpgradedGiftValueInfo', name }).catch(() => null);
+    return { gift: g, valueInfo: vi, ev: evaluateGift(g, settings, session.me?.id) };
+  });
   saveGift(gift, ev);
   res.json({
     name, title: gift.title, number: gift.number,

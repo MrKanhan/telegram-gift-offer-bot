@@ -1,4 +1,5 @@
 'use strict';
+require('./env');
 const path = require('path');
 const fs = require('fs');
 const Database = require('better-sqlite3');
@@ -14,6 +15,7 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 const db = new Database(path.join(DATA_DIR, 'app.db'));
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
+db.pragma('busy_timeout = 8000'); // web app and cron job may write at the same time
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (
@@ -127,6 +129,33 @@ CREATE TABLE IF NOT EXISTS logs (
 CREATE INDEX IF NOT EXISTS logs_acc ON logs(account_id, id);
 `);
 
+// Cross-process state (cron mode) and locks.
+db.exec(`
+CREATE TABLE IF NOT EXISTS locks (
+  name       TEXT PRIMARY KEY,
+  holder     TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  wanted_at  INTEGER
+);
+CREATE TABLE IF NOT EXISTS app_state (
+  key   TEXT PRIMARY KEY,
+  value TEXT
+);
+`);
+
+// Additive migrations for databases created by earlier versions.
+const accountCols = new Set(db.prepare('PRAGMA table_info(accounts)').all().map((c) => c.name));
+for (const [col, type] of [
+  ['engine_status', 'TEXT'], ['engine_detail', 'TEXT'], ['next_send_at', 'INTEGER'],
+  ['last_run_at', 'INTEGER'], ['flood_until', 'INTEGER'],
+  ['auth_prompt', 'TEXT'], ['auth_answer', 'TEXT'], ['auth_error', 'TEXT'],
+]) {
+  if (!accountCols.has(col)) db.exec(`ALTER TABLE accounts ADD COLUMN ${col} ${type}`);
+}
+
+const getState = (key) => db.prepare('SELECT value FROM app_state WHERE key = ?').get(key)?.value ?? null;
+const setState = (key, value) => db.prepare('INSERT OR REPLACE INTO app_state (key, value) VALUES (?, ?)').run(key, value == null ? null : String(value));
+
 function log(accountId, level, msg) {
   db.prepare('INSERT INTO logs (account_id, level, msg, ts) VALUES (?, ?, ?, ?)')
     .run(accountId ?? null, level, String(msg).slice(0, 2000), Date.now());
@@ -139,4 +168,4 @@ setInterval(() => {
   db.prepare('DELETE FROM logs WHERE ts < ?').run(Date.now() - 14 * 86400e3);
 }, 6 * 3600e3).unref();
 
-module.exports = { db, log, DATA_DIR };
+module.exports = { db, log, DATA_DIR, getState, setState };

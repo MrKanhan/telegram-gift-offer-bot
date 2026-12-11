@@ -1,5 +1,5 @@
 'use strict';
-const { db, log } = require('./db');
+const { db, log, getState, setState } = require('./db');
 const { normalizeSettings } = require('./config');
 const { floodSeconds } = require('./telegram');
 const { evaluateGift, saveGift, markGiftIneligible, syncCollections, sleep } = require('./gifts');
@@ -16,14 +16,21 @@ function startOfDay(ts = Date.now()) { const d = new Date(ts); d.setHours(0, 0, 
 function endOfDay(ts = Date.now()) { return startOfDay(ts) + 86400e3; }
 
 class Engine {
-  constructor(accountId, session) {
+  /**
+   * @param {object} opts
+   * @param {boolean} opts.cronMode  true: no timers in this process; work happens
+   *   in short runOnce() passes started by the cron job.
+   */
+  constructor(accountId, session, { cronMode = false } = {}) {
     this.accountId = accountId;
     this.session = session;
+    this.cronMode = cronMode;
     this.timer = null;
     this.busy = false;
-    this.status = 'stopped';
-    this.statusDetail = '';
-    this.nextSendAt = 0;
+    const acc = this.account() || {};
+    this.status = acc.engine_status || 'stopped';
+    this.statusDetail = acc.engine_detail || '';
+    this._nextSendAt = Number(acc.next_send_at || 0);
     this.nextScanAt = 0;
     this.lastTrackAt = 0;
     this.syncing = false;
@@ -38,9 +45,17 @@ class Engine {
     session.on('ready', () => { this.lastTrackAt = 0; });
 
     // Status tracking runs whenever Telegram is connected, even with the engine stopped.
+    // (In cron mode every cron run tracks instead.)
     this.tracking = false;
     this.ownerCheckedAt = new Map();
-    this.trackTimer = setInterval(() => this._trackTick(), 30e3);
+    this.trackTimer = cronMode ? null : setInterval(() => this._trackTick(), 30e3);
+  }
+
+  // Persisted so the dashboard (and the next cron run) can see them.
+  get nextSendAt() { return this._nextSendAt; }
+  set nextSendAt(v) {
+    this._nextSendAt = v;
+    db.prepare('UPDATE accounts SET next_send_at = ? WHERE id = ?').run(v, this.accountId);
   }
 
   async _trackTick() {
@@ -55,34 +70,87 @@ class Engine {
 
   dispose() {
     this.stop(false);
-    clearInterval(this.trackTimer);
+    if (this.trackTimer) clearInterval(this.trackTimer);
   }
 
   account() { return db.prepare('SELECT * FROM accounts WHERE id = ?').get(this.accountId); }
   settings() { return normalizeSettings(JSON.parse(this.account()?.settings || '{}')); }
-  get running() { return !!this.timer; }
+  get running() { return this.cronMode ? !!this.account()?.engine_enabled : !!this.timer; }
 
   start() {
-    if (this.timer) return;
+    if (this.timer || (this.cronMode && this.running)) return;
     db.prepare('UPDATE accounts SET engine_enabled = 1 WHERE id = ?').run(this.accountId);
-    this.status = 'starting';
+    this._set('starting', this.cronMode ? 'Waiting for the next cron run' : '');
     this.nextSendAt = Date.now() + 10e3;
-    this.timer = setInterval(() => this._tick(), TICK_MS);
+    if (!this.cronMode) this.timer = setInterval(() => this._tick(), TICK_MS);
     log(this.accountId, 'info', `Engine started (${this.settings().dryRun ? 'DRY RUN, nothing will be sent' : 'LIVE'})`);
   }
 
   stop(persist = true) {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
-    this.status = 'stopped';
-    this.statusDetail = '';
     if (persist) {
+      this._set('stopped', '');
       db.prepare('UPDATE accounts SET engine_enabled = 0 WHERE id = ?').run(this.accountId);
       log(this.accountId, 'info', 'Engine stopped');
     }
   }
 
-  _set(status, detail = '') { this.status = status; this.statusDetail = detail; }
+  _set(status, detail = '') {
+    this.status = status;
+    this.statusDetail = detail;
+    db.prepare('UPDATE accounts SET engine_status = ?, engine_detail = ? WHERE id = ?').run(status, detail, this.accountId);
+  }
+
+  /**
+   * Cron mode: one bounded pass. Tracks pending offers, then keeps scanning and
+   * sending due offers until the deadline, or until the dashboard asks for
+   * the Telegram session (shouldYield).
+   */
+  async runOnce({ deadline, shouldYield = () => false }) {
+    const s = this.session;
+    db.prepare('UPDATE accounts SET last_run_at = ? WHERE id = ?').run(Date.now(), this.accountId);
+    if (s.flooded) { this._set('flood_wait', `Telegram rate limit until ${new Date(s.floodUntil).toLocaleTimeString()}`); return; }
+    await this.trackPending().catch((e) => { if (!floodSeconds(e)) log(this.accountId, 'error', `Tracking error: ${e.message}`); });
+    if (!this.running) return;
+
+    let settings = this.settings();
+    const syncRequested = getState('sync_requested') === '1';
+    const stale = !db.prepare('SELECT 1 FROM collections WHERE valid = 1 AND last_synced > ?').get(Date.now() - 24 * 3600e3);
+    if (syncRequested || stale || !this._scanCollections(settings).length) {
+      this._set('syncing', 'Refreshing the gift collection catalog');
+      // Resumable: skip collections already refreshed since the request (or in the last 12 h).
+      const syncedBefore = syncRequested
+        ? Number(getState('sync_started_at') || Date.now())
+        : Date.now() - 12 * 3600e3;
+      const done = await syncCollections(s, settings, { syncedBefore, deadline: deadline - 30e3, shouldYield }).catch((e) => { if (!floodSeconds(e)) log(this.accountId, 'error', `Sync error: ${e.message}`); return null; });
+      if (done?.complete) setState('sync_requested', '0');
+    }
+
+    while (Date.now() < deadline - 5e3 && !shouldYield() && this.running) {
+      if (s.flooded) { this._set('flood_wait', `Telegram rate limit until ${new Date(s.floodUntil).toLocaleTimeString()}`); break; }
+      settings = this.settings();
+      const collections = this._scanCollections(settings);
+      try {
+        if (Date.now() >= this.nextSendAt) {
+          await this.trySend(settings);
+          continue;
+        }
+        const queue = this._candidateCount(settings);
+        if (queue < QUEUE_TARGET && collections.length) {
+          await this.scanOne(settings, collections);
+        } else if (this.nextSendAt > deadline) {
+          break; // nothing useful left to do in this run
+        }
+      } catch (e) {
+        if (!floodSeconds(e)) log(this.accountId, 'error', `Engine error: ${e.message}`);
+      }
+      await sleep(Math.round(settings.scanDelaySec * 1000 * (0.7 + Math.random() * 0.6)));
+    }
+    if (this.running && !['waiting_stars', 'daily_limit', 'price_too_low', 'flood_wait'].includes(this.status)) {
+      this._set('idle', `Next offer around ${new Date(this.nextSendAt).toLocaleTimeString()} · cron`);
+    }
+  }
 
   async _tick() {
     if (this.busy) return;
@@ -452,11 +520,16 @@ class Engine {
 
   publicState() {
     const settings = this.settings();
+    const acc = this.account() || {};
+    const lastRunAt = acc.last_run_at || null;
     return {
+      mode: this.cronMode ? 'cron' : 'worker',
+      lastRunAt,
+      cronStale: this.cronMode && this.running && (!lastRunAt || Date.now() - lastRunAt > 20 * 60e3),
       running: this.running,
-      status: this.status,
-      detail: this.statusDetail,
-      nextSendAt: this.running ? this.nextSendAt : null,
+      status: this.cronMode ? acc.engine_status || 'stopped' : this.status,
+      detail: this.cronMode ? acc.engine_detail || '' : this.statusDetail,
+      nextSendAt: this.running ? (this.cronMode ? Number(acc.next_send_at || 0) || null : this.nextSendAt) : null,
       queue: this._candidateCount(settings),
       sentToday: this.sentToday(settings),
       scanCollections: this._scanCollections(settings).length,
