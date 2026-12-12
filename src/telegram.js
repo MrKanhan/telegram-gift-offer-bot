@@ -184,7 +184,7 @@ class TgSession extends EventEmitter {
   get flooded() { return Date.now() < this.floodUntil; }
 
   async loadOptions() {
-    for (const name of ['gift_resale_star_count_min', 'gift_resale_star_count_max']) {
+    for (const name of ['gift_resale_star_count_min', 'gift_resale_star_count_max', 'gift_resale_star_earnings_per_mille']) {
       const v = await this.invoke({ _: 'getOption', name }).catch(() => null);
       if (v && 'value' in v) this.options[name] = Number(v.value);
     }

@@ -291,6 +291,7 @@ main { min-width: 0; display: flex; flex-direction: column; }
 .set-row label { flex: 1; min-width: 0; cursor: pointer; }
 .set-row .desc { display: block; color: var(--text-secondary); font-size: 13px; }
 .set-row input[type=number], .set-row select { width: 130px; text-align: right; }
+.set-row select.wide { min-width: 210px; } /* option text longer than "12 hours" */
 .set-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); }
 .set-grid .set-row::before { left: 16px; }
 

@@ -9,13 +9,14 @@ const PERMISSIONS = {
   'engine.control':     'Start and stop the offer engine',
   'settings.edit':      'Change offer settings (price, limits, dry run)',
   'collections.manage': 'Sync, add and enable gift collections',
+  'targets.manage':     'Import and manage username targets, list bought gifts for sale',
   'accounts.all':       'See and control every Telegram account',
   'users.manage':       'Approve users, change roles and permissions',
 };
 
 const ROLE_PRESETS = {
   admin: Object.keys(PERMISSIONS),
-  operator: ['dashboard.view', 'offers.view', 'logs.view', 'accounts.own', 'engine.control', 'settings.edit', 'collections.manage'],
+  operator: ['dashboard.view', 'offers.view', 'logs.view', 'accounts.own', 'engine.control', 'settings.edit', 'collections.manage', 'targets.manage'],
   viewer: ['dashboard.view', 'offers.view', 'logs.view'],
 };
 
@@ -36,7 +37,33 @@ const DEFAULT_SETTINGS = {
   scanDelaySec: 8,           // base delay between gift lookups
   minGapSec: 45,             // minimum gap between two offers
   skipPaidMessageUsers: true,
+  discovery: 'targets',      // targets: check imported usernames' profiles · catalog: random gifts by name
+  canaryUsername: '',        // optional: a profile known to show gifts; checks pause while it shows none
+  autoRelist: false,         // list gifts bought through accepted offers for sale
+  relistDiscountPct: 10,     // list price = cheapest Stars listing of the same gift − this %
+  autoRelistSince: 0,        // set by the server when autoRelist is turned on (older buys are left alone)
 };
+
+/** Telegram usernames: 4–32 characters, letters, digits and underscores, starting with a letter. */
+const USERNAME_RE = /^[a-z][a-z0-9_]{3,31}$/i;
+
+/**
+ * Parse pasted text or a .txt file: one username per line, or separated by
+ * commas, semicolons or spaces; "@name", "name" and t.me/name links all work.
+ * Returns { valid: [lowercase, de-duplicated], invalid: [...], duplicates }.
+ */
+function parseUsernames(text) {
+  const seen = new Set(); const valid = []; const invalid = []; let duplicates = 0;
+  for (let raw of String(text || '').split(/[\s,;]+/)) {
+    raw = raw.trim().replace(/^(?:https?:\/\/)?(?:www\.)?(?:t|telegram)\.me\//i, '').replace(/^@+/, '').replace(/[/?#].*$/, '');
+    if (!raw) continue;
+    if (!USERNAME_RE.test(raw)) { if (invalid.length < 1e5) invalid.push(raw); continue; }
+    const u = raw.toLowerCase();
+    if (seen.has(u)) { duplicates++; continue; }
+    seen.add(u); valid.push(u);
+  }
+  return { valid, invalid, duplicates };
+}
 
 const num = (v, min, max, def) => {
   const n = Number(v);
@@ -63,6 +90,15 @@ function normalizeSettings(input = {}, base = DEFAULT_SETTINGS) {
   if ('collectionFloorMinUsd' in i) s.collectionFloorMinUsd = num(i.collectionFloorMinUsd, 0, 1e7, s.collectionFloorMinUsd);
   if ('scanDelaySec' in i) s.scanDelaySec = num(i.scanDelaySec, 1, 600, s.scanDelaySec);
   if ('minGapSec' in i) s.minGapSec = num(i.minGapSec, 5, 3600, s.minGapSec);
+  if ('discovery' in i) s.discovery = ['targets', 'catalog'].includes(i.discovery) ? i.discovery : s.discovery;
+  if ('canaryUsername' in i) {
+    const c = String(i.canaryUsername || '').trim().replace(/^@+/, '').toLowerCase();
+    s.canaryUsername = USERNAME_RE.test(c) ? c : '';
+  }
+  if ('autoRelist' in i) s.autoRelist = Boolean(i.autoRelist);
+  if ('relistDiscountPct' in i) s.relistDiscountPct = num(i.relistDiscountPct, 0, 90, s.relistDiscountPct);
+  // Stored settings carry autoRelistSince; the settings API strips it from requests (server-managed).
+  if ('autoRelistSince' in i) s.autoRelistSince = num(i.autoRelistSince, 0, 1e15, s.autoRelistSince);
   return s;
 }
 
@@ -87,5 +123,5 @@ const SEED_COLLECTIONS = [
 
 module.exports = {
   PERMISSIONS, ROLE_PRESETS, DEFAULT_SETTINGS, ALLOWED_DURATIONS_H,
-  normalizeSettings, SEED_COLLECTIONS,
+  normalizeSettings, SEED_COLLECTIONS, USERNAME_RE, parseUsernames,
 };

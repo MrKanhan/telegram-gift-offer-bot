@@ -20,15 +20,18 @@ function prefixOf(name) {
 
 /**
  * Decide whether an upgraded gift is a target.
+ * knownOwnerId: the user whose profile the gift was read from (username
+ * targets); used when Telegram leaves owner_id out of the gift itself.
  * Returns { eligible, reason, ownerId, ownerName, cents }.
  */
-function evaluateGift(gift, settings, myId) {
+function evaluateGift(gift, settings, myId, knownOwnerId = null) {
   const cents = valueCents(gift, settings);
-  const ownerId = gift.owner_id?._ === 'messageSenderUser' ? gift.owner_id.user_id : null;
+  let ownerId = gift.owner_id?._ === 'messageSenderUser' ? gift.owner_id.user_id : null;
+  if (!gift.owner_id && knownOwnerId) ownerId = knownOwnerId;
   const out = { eligible: false, reason: null, ownerId, ownerName: gift.owner_name || '', cents };
   if (gift.is_burned) out.reason = 'burned';
-  else if (!gift.owner_id) out.reason = 'owner hidden';
-  else if (gift.owner_id._ !== 'messageSenderUser') out.reason = 'owned by a channel';
+  else if (!gift.owner_id && !knownOwnerId) out.reason = 'owner hidden';
+  else if (gift.owner_id && gift.owner_id._ !== 'messageSenderUser') out.reason = 'owned by a channel';
   else if (gift.owner_address) out.reason = 'held in a TON wallet';
   else if (myId && ownerId === myId) out.reason = 'owned by you';
   else if (gift.resale_parameters) out.reason = 'listed for sale';
@@ -39,17 +42,63 @@ function evaluateGift(gift, settings, myId) {
   return out;
 }
 
-function saveGift(gift, ev) {
+function saveGift(gift, ev, via = null) {
   db.prepare(`
-    INSERT INTO gifts (name, prefix, title, number, owner_tg_id, owner_name, value_usd_cents, eligible, skip_reason, checked_at)
-    VALUES (@name, @prefix, @title, @number, @owner, @ownerName, @cents, @eligible, @reason, @now)
+    INSERT INTO gifts (name, prefix, title, number, owner_tg_id, owner_name, value_usd_cents, eligible, skip_reason, checked_at, via)
+    VALUES (@name, @prefix, @title, @number, @owner, @ownerName, @cents, @eligible, @reason, @now, @via)
     ON CONFLICT(name) DO UPDATE SET owner_tg_id=@owner, owner_name=@ownerName, value_usd_cents=@cents,
-      eligible=@eligible, skip_reason=@reason, checked_at=@now, title=@title, number=@number`)
+      eligible=@eligible, skip_reason=@reason, checked_at=@now, title=@title, number=@number, via=@via`)
     .run({
       name: gift.name, prefix: prefixOf(gift.name), title: gift.title, number: gift.number,
       owner: ev.ownerId, ownerName: ev.ownerName, cents: ev.cents,
-      eligible: ev.eligible ? 1 : 0, reason: ev.reason, now: Date.now(),
+      eligible: ev.eligible ? 1 : 0, reason: ev.reason, now: Date.now(), via,
     });
+}
+
+const UPGRADED_ONLY = { exclude_unlimited: true, exclude_upgradable: true, exclude_non_upgradable: true };
+
+/**
+ * Upgraded gifts on a user's profile (what the Telegram app shows on the
+ * owner's Gifts tab). Returns { total, gifts: [{ received, gift }] }.
+ */
+async function profileGifts(session, userId, max = 300) {
+  const out = []; let offset = ''; let total = 0;
+  for (let page = 0; page < 6 && out.length < max; page++) {
+    const r = await session.invoke({
+      _: 'getReceivedGifts', owner_id: { _: 'messageSenderUser', user_id: userId },
+      collection_id: 0, ...UPGRADED_ONLY, offset, limit: 100,
+    });
+    total = r.total_count;
+    for (const g of r.gifts || []) if (g.gift?._ === 'sentGiftUpgraded') out.push({ received: g, gift: g.gift.gift });
+    if (!r.next_offset) break;
+    offset = r.next_offset;
+    await sleep(jitter(800));
+  }
+  return { total, gifts: out };
+}
+
+/**
+ * Cheapest listing of a gift that can be bought with Stars. Listings that can
+ * only be bought with TON are skipped: they are often far below the Stars
+ * floor the Telegram app shows. excludeName: our own listing.
+ */
+async function starsFloor(session, regularGiftId, excludeName = null) {
+  let offset = '';
+  for (let page = 0; page < 5; page++) {
+    const r = await session.invoke({
+      _: 'searchGiftsForResale', gift_id: regularGiftId, order: { _: 'giftForResaleOrderPrice' },
+      for_crafting: false, attributes: [], offset, limit: 100,
+    });
+    for (const g of r.gifts || []) {
+      const p = g.gift?.resale_parameters;
+      if (!p || p.gram_only || !(Number(p.star_count) > 0) || g.gift.name === excludeName) continue;
+      return { stars: Number(p.star_count), gift: g.gift, listed: r.total_count };
+    }
+    if (!r.next_offset) break;
+    offset = r.next_offset;
+    await sleep(jitter(800));
+  }
+  return null;
 }
 
 function markGiftIneligible(name, reason) {
@@ -67,6 +116,7 @@ async function syncOneCollection(session, prefix, settings) {
   };
   if (row.regular_gift_id && row.regular_gift_id !== '0') {
     try {
+      // First page only: the cheapest listing payable in Stars (TON-only listings skipped).
       const r = await session.invoke({
         _: 'searchGiftsForResale',
         gift_id: row.regular_gift_id,
@@ -74,12 +124,13 @@ async function syncOneCollection(session, prefix, settings) {
         for_crafting: false,
         attributes: [],
         offset: '',
-        limit: 1,
+        limit: 50,
       });
       row.listed = r.total_count;
-      const cheapest = r.gifts?.[0]?.gift;
+      const cheapest = (r.gifts || []).map((g) => g.gift)
+        .find((g) => g?.resale_parameters && !g.resale_parameters.gram_only && Number(g.resale_parameters.star_count) > 0);
       if (cheapest) {
-        row.floorStars = Number(cheapest.resale_parameters?.star_count || 0) || null;
+        row.floorStars = Number(cheapest.resale_parameters.star_count) || null;
         row.floorCents = valueCents(cheapest, settings) || null;
       }
     } catch (e) {
@@ -165,4 +216,7 @@ async function syncCollections(session, settings, { onlyStale = false, syncedBef
   return { ok, bad, complete };
 }
 
-module.exports = { evaluateGift, saveGift, markGiftIneligible, syncCollections, syncOneCollection, valueCents, prefixOf, sleep, jitter };
+module.exports = {
+  evaluateGift, saveGift, markGiftIneligible, syncCollections, syncOneCollection,
+  profileGifts, starsFloor, valueCents, prefixOf, sleep, jitter,
+};

@@ -8,6 +8,8 @@ const S = {
   offers: { status: 'all', q: '', offset: 0, limit: 25 },
   logs: { level: 'all', q: '', offset: 0, limit: 50 },
   tx: { accountId: null, direction: 'all', limit: 25, cursors: [''], page: 0 },
+  targets: { accountId: null, status: 'all', q: '', offset: 0, limit: 50 },
+  resale: { status: 'all', offset: 0, limit: 25 },
 };
 
 // ------------------------------------------------------------------ icons
@@ -202,6 +204,8 @@ $('#auth-form').addEventListener('submit', async (ev) => {
 const ROUTES = [
   { id: 'overview', title: 'Overview', perm: 'dashboard.view', icon: 'chart', color: 'bg-blue' },
   { id: 'offers', title: 'Offers', perm: 'offers.view', icon: 'gift', color: 'bg-orange' },
+  { id: 'targets', title: 'Username targets', perm: 'dashboard.view', icon: 'user', color: 'bg-pink' },
+  { id: 'resale', title: 'Resale', perm: 'dashboard.view', icon: 'money', color: 'bg-red' },
   { id: 'stars', title: 'Stars', perm: 'dashboard.view', icon: 'star', color: 'bg-gold' },
   { id: 'accounts', title: 'Telegram accounts', perm: null, icon: 'phone', color: 'bg-green' },
   { id: 'collections', title: 'Collections', perm: 'dashboard.view', icon: 'grid', color: 'bg-violet' },
@@ -296,7 +300,7 @@ function route() {
   $('#page-title').textContent = r.title;
   $$('#nav a').forEach((a) => a.classList.toggle('active', a.dataset.route === r.id));
   $('#scope-mode').classList.toggle('hidden', !['overview'].includes(r.id));
-  $('#scope-account').classList.toggle('hidden', ['users', 'collections', 'stars', 'accounts'].includes(r.id));
+  $('#scope-account').classList.toggle('hidden', ['users', 'collections', 'stars', 'accounts', 'targets'].includes(r.id));
   closeDrawer();
   window.scrollTo(0, 0);
   render();
@@ -305,9 +309,12 @@ function route() {
 async function render() {
   clearInterval(S.timer);
   const view = $('#view');
-  const fn = { overview: renderOverview, offers: renderOffers, stars: renderStars, accounts: renderAccounts, collections: renderCollections, users: renderUsers, logs: renderLogs }[S.route];
+  const fn = {
+    overview: renderOverview, offers: renderOffers, targets: renderTargets, resale: renderResale, stars: renderStars,
+    accounts: renderAccounts, collections: renderCollections, users: renderUsers, logs: renderLogs,
+  }[S.route];
   try { await fn(view); } catch (e) { view.innerHTML = `<div class="card">${emptyState('warn', e.message)}</div>`; }
-  const every = { overview: 8000, offers: 15000, logs: 10000, accounts: 4000 }[S.route];
+  const every = { overview: 8000, offers: 15000, targets: 10000, resale: 15000, logs: 10000, accounts: 4000 }[S.route];
   if (every) {
     S.timer = setInterval(async () => {
       // Never redraw while someone is typing or a dialog is open.
@@ -343,6 +350,7 @@ const ENGINE_STATUS = {
   waiting_stars: 'waiting for Stars', daily_limit: 'daily limit reached', flood_wait: 'rate limited by Telegram',
   price_too_low: 'price below Telegram minimum', waiting_telegram: 'Telegram offline', scanning: 'scanning gifts…',
   searching: 'searching for targets…', syncing: 'syncing collections…', sending: 'sending offer…', idle: 'running', starting: 'starting…',
+  gifts_hidden: 'paused: Telegram hides gifts from this login',
 };
 const engineLine = (e) => (e.running ? ENGINE_STATUS[e.status] || 'running' : 'engine stopped');
 
@@ -353,6 +361,7 @@ async function renderOverview(view) {
   const mode = $('#scope-mode').value;
   const stats = await api(`/api/stats?account=${scope}&mode=${mode}`);
   const t = stats.totals;
+  const rs = stats.resale || {}; // older servers have no resale totals: show dashes instead of failing the page
   const accs = scopedAccounts();
   const dailyLimit = accs.reduce((n, a) => n + (a.settings.dryRun === (mode === 'dry') ? a.settings.dailyLimit : 0), 0);
 
@@ -380,8 +389,9 @@ async function renderOverview(view) {
     ['clock', 'bg-grey', 'Expired', int(t.expired), 'no answer'],
     ['trend', 'bg-teal', 'Accept rate', t.acceptRate == null ? '—' : `${(t.acceptRate * 100).toFixed(1)}%`, 'of answered'],
     ['star', 'bg-orange', 'Stars spent', int(t.starsSpent), `≈ ${usd(t.costCents)}`],
-    ['gift', 'bg-pink', 'Value bought', usd(t.valueCents), 'worth when bought'],
-    ['money', 'bg-green', 'Profit', usd(t.profitCents), 'value − cost', t.profitCents < 0 ? 'hero neg' : 'hero'],
+    ['gift', 'bg-pink', 'Listed for sale', int(rs.listed), `${int(rs.waiting)} waiting to be listed`],
+    ['check', 'bg-teal', 'Sold', int(rs.sold), `★ ${int(rs.revenueStars)} received after fees`],
+    ['money', 'bg-green', 'Profit', usd(rs.profitCents), `★ ${int(rs.profitStars)}, sold gifts only`, rs.profitCents < 0 ? 'hero neg' : 'hero'],
   ];
 
   view.innerHTML = `
@@ -413,7 +423,7 @@ function engineCard(a) {
       <dt>Star balance</dt><dd><span class="star-ico">★</span> ${int(b.balance)}</dd>
       <dt>Reserved</dt><dd>${int(b.reserved)} for ${int(b.pendingCount)} pending</dd>
       <dt>Can afford</dt><dd>${int(b.offersAffordable)} offer(s) × ${s.priceStars}</dd>
-      <dt>Targets queued</dt><dd>${int(e.queue)} · ${int(e.scanCollections)} collections</dd>
+      <dt>Targets queued</dt><dd>${int(e.queue)} · ${e.discovery === 'catalog' ? `${int(e.scanCollections)} collections` : `<a href="#targets">${int(e.targetsPending)} usernames left</a>`}</dd>
       <dt>Next offer</dt><dd>${e.nextSendAt ? when(e.nextSendAt) : '—'}</dd>
       ${e.mode === 'cron' ? `<dt>Last cron run</dt><dd class="${e.cronStale ? 'neg' : ''}">${esc(ago(e.lastRunAt))}</dd>` : ''}
     </dl>
@@ -551,7 +561,7 @@ async function renderOffers(view, isRefresh) {
       <div class="li-cols">
         <div class="li-col opt"><div class="k">Cost</div><div class="v">${usd(cost)}</div></div>
         <div class="li-col opt"><div class="k">Value bought</div><div class="v">${x.status === 'accepted' ? usd(val) : '—'}</div></div>
-        <div class="li-col"><div class="k">Profit</div><div class="v ${profit > 0 ? 'pos' : profit < 0 ? 'neg' : ''}">${profit == null ? '—' : usd(profit)}</div></div>
+        <div class="li-col"><div class="k">Est. profit</div><div class="v ${profit > 0 ? 'pos' : profit < 0 ? 'neg' : ''}">${profit == null ? '—' : usd(profit)}</div></div>
       </div>
       <div class="li-side"><span class="li-time">${esc(shortTime(x.sent_at))}</span>${offerPill(x.status)}${profit != null ? `<span class="m-only small ${profit >= 0 ? 'pos' : 'neg'}">${profit >= 0 ? '+' : ''}${usd(profit)}</span>` : ''}</div>
     </div>`;
@@ -569,6 +579,267 @@ async function renderOffers(view, isRefresh) {
   let deb;
   $('#of-q').addEventListener('input', (e) => { clearTimeout(deb); deb = setTimeout(() => { o.q = e.target.value; o.offset = 0; renderOffers(view, true); }, 300); });
   bindPager($('#offers-body'), o, () => renderOffers(view, true));
+}
+
+// ------------------------------------------------------- username targets
+/** Same rules as the server: one per line or comma separated, @ optional, t.me links allowed. */
+const USERNAME_RE = /^[a-z][a-z0-9_]{3,31}$/i;
+function parseUsernames(text) {
+  const seen = new Set(); let invalid = 0; let duplicates = 0;
+  for (let raw of String(text || '').split(/[\s,;]+/)) {
+    raw = raw.trim().replace(/^(?:https?:\/\/)?(?:www\.)?(?:t|telegram)\.me\//i, '').replace(/^@+/, '').replace(/[/?#].*$/, '');
+    if (!raw) continue;
+    if (!USERNAME_RE.test(raw)) { invalid++; continue; }
+    const u = raw.toLowerCase();
+    if (seen.has(u)) duplicates++; else seen.add(u);
+  }
+  return { count: seen.size, invalid, duplicates };
+}
+
+const TARGET_STATUS = {
+  pending: ['neutral', '○', 'Not checked'],
+  gifts: ['good', '✓', 'Has gifts'],
+  no_gifts: ['neutral', '–', 'No gifts'],
+  not_found: ['critical', '✕', 'Not found'],
+  not_user: ['neutral', '•', 'Not a person'],
+  error: ['serious', '!', 'Error'],
+};
+
+function durationText(sec) {
+  if (sec < 90) return `${Math.round(sec)} s`;
+  if (sec < 5400) return `${Math.round(sec / 60)} min`;
+  if (sec < 172800) return `${Math.round(sec / 3600)} h`;
+  return `${Math.round(sec / 86400)} days`;
+}
+
+async function renderTargets(view, isRefresh) {
+  await loadAccounts();
+  const T = S.targets;
+  if (!S.accounts.length) {
+    view.innerHTML = `<div class="card">${emptyState('user', 'Add a Telegram account first.')}<div class="row" style="justify-content:center"><a class="btn primary" href="#accounts">Telegram accounts</a></div></div>`;
+    return;
+  }
+  if (!S.accounts.some((a) => a.id === T.accountId)) { T.accountId = S.accounts[0].id; T.offset = 0; }
+  const a = S.accounts.find((x) => x.id === T.accountId);
+  const r = await api(`/api/accounts/${a.id}/targets?status=${T.status}&q=${encodeURIComponent(T.q)}&limit=${T.limit}&offset=${T.offset}`);
+  if (r.total && T.offset >= r.total) { T.offset = Math.max(0, (Math.ceil(r.total / T.limit) - 1) * T.limit); return renderTargets(view, isRefresh); }
+  const c = r.counts;
+  const manage = a.access.control && has('targets.manage');
+  const checked = c.all - c.pending;
+  const e = a.engine;
+
+  const banners = [];
+  if (a.settings.discovery !== 'targets') banners.push(banner('warn', 'warn', `<b>${esc(a.label)}</b> looks for gifts in the random catalog, not in these usernames. Set <b>Find targets by</b> to <i>Username targets</i> in its <a href="#accounts">settings</a>.`));
+  if (e.running && e.status === 'gifts_hidden') banners.push(banner('danger', 'warn', esc(e.detail)));
+  else if (!e.running && c.pending) banners.push(banner('', 'info', `The engine is stopped. Start it on the <a href="#overview">Overview</a> to check usernames${a.settings.dryRun ? ' (dry run: targets are logged, no offers sent)' : ''}.`));
+  if (e.running && e.status === 'flood_wait') banners.push(banner('warn', 'clock', `Telegram limits how many usernames an account can look up. Checks continue automatically: ${esc(e.detail)}`));
+
+  const perCheck = Math.max(1, Number(a.settings.scanDelaySec) || 8) * 1.1;
+  const head = `
+    ${S.accounts.length > 1 ? `<div class="row" style="margin-bottom:12px"><select id="tg-acc" aria-label="Telegram account">${S.accounts.map((x) => `<option value="${x.id}" ${x.id === a.id ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}</select></div>` : ''}
+    ${banners.join('')}
+    <div class="tiles">${[
+      ['user', 'bg-blue', 'Usernames', int(c.all), 'in the list'],
+      ['check', 'bg-violet', 'Checked', int(checked), c.all ? `${((checked / c.all) * 100).toFixed(1)}% done` : 'nothing yet'],
+      ['clock', 'bg-grey', 'Left to check', int(c.pending), c.pending ? `≈ ${durationText(c.pending * perCheck)} at the current pace` : 'all done'],
+      ['gift', 'bg-pink', 'With upgraded gifts', int(c.gifts), `${int(r.upgradedFound)} gifts seen`],
+      ['trend', 'bg-teal', 'Gifts matching filters', int(r.eligibleFound), `worth ≥ $${esc(a.settings.minValueUsd)}, not for sale`],
+      ['send', 'bg-orange', 'Offers sent', int(r.offersSent), 'to these users'],
+    ].map(([ic, bg, l, v, s]) => `<div class="tile"><div class="t-ico ${bg}">${icon(ic)}</div>
+      <div class="grow"><div class="label">${esc(l)}</div><div class="value">${v}</div><div class="sub">${esc(s)}</div></div></div>`).join('')}</div>`;
+
+  const tabs = ['all', 'pending', 'gifts', 'no_gifts', 'not_found', 'not_user', 'error'].map((s) => `<button class="tab ${s === T.status ? 'active' : ''}" data-tstatus="${s}" role="tab">${s === 'all' ? 'All' : TARGET_STATUS[s][2]}${c[s] ? `<span class="count">${int(c[s])}</span>` : ''}</button>`).join('');
+
+  const rows = r.targets.map((t) => `<div class="li">
+      ${avatar(t.name || t.username, t.username)}
+      <div class="li-main">
+        <div class="li-title"><span class="tt">${esc(t.name || `@${t.username}`)}</span></div>
+        <div class="li-sub"><a href="https://t.me/${encodeURIComponent(t.username)}" target="_blank" rel="noopener">@${esc(t.username)}</a>${t.status === 'gifts' ? ` · ${int(t.upgraded)} upgraded · ${int(t.eligible)} match` : ''}</div>
+        ${t.error ? `<div class="li-sub small ${t.status === 'error' ? 'neg' : ''}">${esc(t.error)}</div>` : ''}
+      </div>
+      <div class="li-cols">
+        <div class="li-col opt"><div class="k">Upgraded</div><div class="v">${t.upgraded == null ? '—' : int(t.upgraded)}</div></div>
+        <div class="li-col opt"><div class="k">Match</div><div class="v">${t.eligible == null ? '—' : int(t.eligible)}</div></div>
+        <div class="li-col"><div class="k">Offers</div><div class="v">${int(t.offers)}</div></div>
+      </div>
+      <div class="li-side"><span class="li-time">${t.checked_at ? esc(shortTime(t.checked_at)) : ''}</span>${pill(...(TARGET_STATUS[t.status] || ['neutral', '•', t.status]))}</div>
+    </div>`).join('');
+  const body = `<div class="list">${rows || emptyState('user', T.q || T.status !== 'all' ? 'No usernames match this filter.' : 'No usernames yet. Import a list above.')}</div>
+    ${r.total ? pagerHtml(r.total, T.offset, T.limit, [50, 100, 200]) : ''}`;
+
+  if (isRefresh && $('#targets-body')) {
+    $('#tg-head').innerHTML = head; $('#tg-tabs').innerHTML = tabs; $('#targets-body').innerHTML = body;
+    bindTargets(view);
+    return;
+  }
+
+  view.innerHTML = `<div id="tg-head">${head}</div>
+    ${manage ? `<div class="card">
+      <div class="section-title">Import usernames</div>
+      <p class="hint" style="margin:0 0 10px">One per line or separated by commas, with or without <b>@</b>. t.me links work too. Usernames already in the list are skipped, and each username is checked only once, even after a restart.</p>
+      <textarea id="tg-text" rows="5" style="width:100%;resize:vertical" placeholder="@username1&#10;username2, username3" aria-label="Usernames"></textarea>
+      <div class="row" style="margin-top:10px">
+        <label class="btn" style="cursor:pointer">${icon('plus', 'sm')} Choose .txt file<input type="file" id="tg-file" accept=".txt,.csv,text/plain" hidden></label>
+        <span class="muted small grow" id="tg-count">No usernames entered</span>
+        <button class="btn primary" id="tg-import" disabled>Import</button>
+      </div>
+      <p class="hint" style="margin:10px 0 0">If every username comes back with <b>No gifts</b>, Telegram may still be hiding gifts from this login: new logins get a hold of about 7 days. Set a <b>Canary username</b> in the account settings so checks pause on their own, then use <b>Check "No gifts" again</b>.</p>
+    </div>` : ''}
+    <div class="card flush">
+      <div style="padding:12px 16px 0">
+        <div class="tabs" role="tablist" id="tg-tabs">${tabs}</div>
+        <div class="row" style="margin-bottom:8px">
+          <div class="search">${icon('search', 'sm')}<input id="tg-q" placeholder="Search username or name" value="${esc(T.q)}" aria-label="Search usernames"></div>
+          ${manage ? `<button class="btn small" data-requeue="no_gifts">${icon('refresh', 'sm')} Check "No gifts" again</button>
+            <button class="btn small" data-requeue="error">${icon('refresh', 'sm')} Retry errors</button>
+            <button class="btn danger small" id="tg-remove">Remove this tab's usernames</button>` : ''}
+        </div>
+      </div>
+      <div id="targets-body">${body}</div>
+    </div>`;
+
+  // Import: text box or .txt file (large files are kept in memory, not shown in the box).
+  let importText = '';
+  const showCount = () => {
+    const p = parseUsernames(importText);
+    $('#tg-count').textContent = p.count
+      ? `${int(p.count)} username${p.count === 1 ? '' : 's'} found${p.duplicates ? ` · ${int(p.duplicates)} duplicates` : ''}${p.invalid ? ` · ${int(p.invalid)} invalid` : ''}`
+      : (p.invalid ? `${int(p.invalid)} invalid entries, no usernames` : 'No usernames entered');
+    $('#tg-import').disabled = !p.count;
+  };
+  $('#tg-text')?.addEventListener('input', (ev) => { importText = ev.target.value; showCount(); });
+  $('#tg-file')?.addEventListener('change', async (ev) => {
+    const file = ev.target.files[0];
+    if (!file) return;
+    importText = await file.text();
+    const box = $('#tg-text');
+    if (importText.length <= 300000) box.value = importText;
+    else { box.value = ''; box.placeholder = `${file.name} loaded (${(file.size / 1048576).toFixed(1)} MB)`; }
+    showCount();
+    ev.target.value = '';
+  });
+  $('#tg-import')?.addEventListener('click', run(async () => {
+    $('#tg-import').disabled = true;
+    try {
+      const res = await api(`/api/accounts/${a.id}/targets/import`, { method: 'POST', body: { text: importText } });
+      toast(`Added ${int(res.added)} new username${res.added === 1 ? '' : 's'}${res.already ? `, ${int(res.already)} already in the list` : ''}${res.invalid ? `, ${int(res.invalid)} invalid skipped` : ''}`);
+      importText = '';
+      renderTargets(view);
+    } finally { if ($('#tg-import')) $('#tg-import').disabled = false; }
+  }));
+  let deb;
+  $('#tg-q').addEventListener('input', (ev) => { clearTimeout(deb); deb = setTimeout(() => { T.q = ev.target.value; T.offset = 0; renderTargets(view, true); }, 300); });
+  $$('[data-requeue]', view).forEach((b) => b.addEventListener('click', run(async () => {
+    const res = await api(`/api/accounts/${a.id}/targets/requeue`, { method: 'POST', body: { status: b.dataset.requeue } });
+    toast(`${int(res.requeued)} username(s) will be checked again`);
+    renderTargets(view, true);
+  })));
+  $('#tg-remove')?.addEventListener('click', run(async () => {
+    const label = T.status === 'all' ? 'all usernames' : `the usernames marked "${TARGET_STATUS[T.status][2]}"`;
+    if (!await confirmDlg('Remove usernames', `Remove ${label} from the list? Their check results are forgotten.`, 'Remove', true)) return;
+    const res = await api(`/api/accounts/${a.id}/targets`, { method: 'DELETE', body: { status: T.status } });
+    toast(`Removed ${int(res.removed)} username(s)`);
+    renderTargets(view);
+  }));
+  bindTargets(view);
+}
+
+function bindTargets(view) {
+  const T = S.targets;
+  $('#tg-acc')?.addEventListener('change', (ev) => { T.accountId = Number(ev.target.value); T.offset = 0; renderTargets(view); });
+  $$('[data-tstatus]', view).forEach((b) => b.addEventListener('click', () => { T.status = b.dataset.tstatus; T.offset = 0; renderTargets(view, true); }));
+  bindPager($('#targets-body'), T, () => renderTargets(view, true));
+}
+
+// ----------------------------------------------------------------- resale
+const HOLD_STATUS = {
+  waiting: ['warning', '◷', 'Waiting'],
+  listed: ['info', '◇', 'Listed'],
+  sold: ['good', '✓', 'Sold'],
+  kept: ['neutral', '•', 'Kept'],
+  gone: ['neutral', '○', 'Gone'],
+  failed: ['serious', '!', 'Failed'],
+};
+const stars = (n) => (n == null ? '—' : `<span class="star-ico">★</span> ${int(n)}`);
+
+async function renderResale(view, isRefresh) {
+  await loadAccounts();
+  const R = S.resale;
+  const scope = $('#scope-account').value;
+  const r = await api(`/api/holdings?account=${scope}&status=${R.status}&limit=${R.limit}&offset=${R.offset}`);
+  if (r.total && R.offset >= r.total) { R.offset = Math.max(0, (Math.ceil(r.total / R.limit) - 1) * R.limit); return renderResale(view, isRefresh); }
+  const t = r.totals;
+  const accs = scopedAccounts();
+  const off = accs.filter((a) => !a.settings.autoRelist);
+  const banners = off.length ? [banner('', 'info', `Auto-sell is off for ${off.map((a) => `<b>${esc(a.label)}</b>`).join(', ')}. Bought gifts are tracked, but listed only with <b>List now</b>. Turn it on in <a href="#accounts">Telegram accounts</a> → settings.`)] : [];
+  const head = `${banners.join('')}
+    <div class="tiles">${[
+      ['clock', 'bg-gold', 'Waiting to list', int(t.waiting), 'bought, not listed yet'],
+      ['gift', 'bg-pink', 'Listed', int(t.listed), t.listed ? `★ ${int(t.listedStars)} asking in total` : 'for sale now'],
+      ['check', 'bg-teal', 'Sold', int(t.sold), `${int(t.kept)} kept`],
+      ['star', 'bg-blue', 'Received', stars(t.revenueStars), 'from sales, after fees'],
+      ['close', 'bg-grey', 'Telegram fees', stars(t.feeStars), 'kept by Telegram on sales'],
+      ['money', 'bg-green', 'Profit', stars(t.profitStars), `≈ ${usd(t.profitCents)} · sold gifts only`, t.profitStars < 0 ? 'hero neg' : 'hero'],
+    ].map(([ic, bg, l, v, s, cls = '']) => `<div class="tile ${cls}"><div class="t-ico ${bg}">${icon(ic)}</div>
+      <div class="grow"><div class="label">${esc(l)}</div><div class="value">${v}</div><div class="sub">${esc(s)}</div></div></div>`).join('')}</div>`;
+
+  const counts = { all: null, waiting: t.waiting, listed: t.listed, sold: t.sold, kept: t.kept, problems: t.problems };
+  const tabs = Object.keys(counts).map((s) => `<button class="tab ${s === R.status ? 'active' : ''}" data-rstatus="${s}" role="tab">${{ all: 'All', problems: 'Problems' }[s] || HOLD_STATUS[s][2]}${counts[s] ? `<span class="count">${int(counts[s])}</span>` : ''}</button>`).join('');
+
+  const rows = r.holdings.map((h) => {
+    const acc = S.accounts.find((a) => a.id === h.account_id);
+    const canAct = acc?.access.control && has('targets.manage');
+    const profit = h.status === 'sold' ? h.sold_net_stars - h.buy_stars : null;
+    const sub2 = h.status === 'sold' ? `sold ${when(h.sold_at)} · Telegram fee ★ ${int(h.fee_stars)}`
+      : h.status === 'listed' ? `listed ${when(h.listed_at)}${h.floor_stars ? ` · cheapest Stars listing was ★ ${int(h.floor_stars)}` : ''}` : '';
+    return `<div class="li">
+      ${avatar(h.gift_title || h.gift_name, h.gift_name)}
+      <div class="li-main">
+        <div class="li-title"><span class="tt">${esc(h.gift_title || h.gift_name)}</span></div>
+        <div class="li-sub">${nftLink(h.gift_name)} · bought for <span class="star-ico">★</span>${int(h.buy_stars)} on ${when(h.bought_at)}${S.accounts.length > 1 ? ` · ${esc(h.account_label)}` : ''}</div>
+        ${sub2 ? `<div class="li-sub small">${esc(sub2)}</div>` : ''}
+        ${h.note ? `<div class="li-sub small ${h.status === 'failed' ? 'neg' : ''}">${esc(h.note)}</div>` : ''}
+        ${canAct && ['waiting', 'kept', 'failed'].includes(h.status) ? `<div class="row" style="margin-top:6px;gap:6px">
+          <button class="btn primary small" data-hold="list" data-id="${h.id}">List now</button>
+          ${h.status === 'waiting' ? `<button class="btn small" data-hold="keep" data-id="${h.id}">Keep</button>` : ''}</div>` : ''}
+      </div>
+      <div class="li-cols">
+        <div class="li-col opt"><div class="k">Price</div><div class="v">${stars(h.list_stars)}</div></div>
+        <div class="li-col opt"><div class="k">Received</div><div class="v">${stars(h.sold_net_stars)}</div></div>
+        <div class="li-col"><div class="k">Profit</div><div class="v ${profit > 0 ? 'pos' : profit < 0 ? 'neg' : ''}">${profit == null ? '—' : `${profit > 0 ? '+' : ''}${int(profit)} ★`}</div></div>
+      </div>
+      <div class="li-side"><span class="li-time">${esc(shortTime(h.sold_at || h.listed_at || h.bought_at))}</span>${pill(...(HOLD_STATUS[h.status] || ['neutral', '•', h.status]))}</div>
+    </div>`;
+  }).join('');
+  const body = `<div class="list">${rows || emptyState('money', R.status !== 'all' ? 'Nothing here.' : 'No gifts bought yet. When an offer is accepted, the gift shows up here and is listed for sale if auto-sell is on.')}</div>
+    ${r.total ? pagerHtml(r.total, R.offset, R.limit) : ''}`;
+
+  if (isRefresh && $('#resale-body')) {
+    $('#rs-head').innerHTML = head; $('#rs-tabs').innerHTML = tabs; $('#resale-body').innerHTML = body;
+    bindResale(view);
+    return;
+  }
+  view.innerHTML = `<div id="rs-head">${head}</div>
+    <div class="card flush">
+      <div style="padding:12px 16px 0">
+        <div class="tabs" role="tablist" id="rs-tabs">${tabs}</div>
+        <p class="hint" style="margin:0 0 10px">Gifts bought through accepted offers, including offers you send by hand in the Telegram app. Auto-sell lists each one ${accs.length === 1 ? `${esc(accs[0].settings.relistDiscountPct)}%` : 'a set percentage'} below the cheapest listing of the same gift that can be bought with Stars (TON-only listings are ignored), once Telegram allows resale. Profit counts only sold gifts: Stars received after Telegram's fee, minus the price paid.</p>
+      </div>
+      <div id="resale-body">${body}</div>
+    </div>`;
+  bindResale(view);
+}
+
+function bindResale(view) {
+  const R = S.resale;
+  $$('[data-rstatus]', view).forEach((b) => b.addEventListener('click', () => { R.status = b.dataset.rstatus; R.offset = 0; renderResale(view, true); }));
+  $$('[data-hold]', view).forEach((b) => b.addEventListener('click', run(async () => {
+    b.disabled = true;
+    await api(`/api/holdings/${b.dataset.id}/${b.dataset.hold}`, { method: 'POST', body: {} });
+    toast(b.dataset.hold === 'list' ? 'It will be listed within a few minutes' : 'Kept: it will not be listed');
+    renderResale(view, true);
+  })));
+  bindPager($('#resale-body'), R, () => renderResale(view, true));
 }
 
 // ------------------------------------------------------- star transactions
@@ -631,6 +902,9 @@ async function renderStars(view) {
 
 // -------------------------------------------------------------- accounts
 const SETTING_FIELDS = [
+  ['discovery', 'Find targets by', 'where the engine looks for gifts', 'select', [['targets', 'Username targets'], ['catalog', 'Random catalog gifts']]],
+  ['canaryUsername', 'Canary username', 'optional: a profile you know shows gifts; checks pause while it shows none', 'text'],
+  ['relistDiscountPct', 'Auto-sell discount', '% below the cheapest Stars listing', 'number', 1],
   ['priceStars', 'Offer price', 'Stars per offer', 'number', 1],
   ['minValueUsd', 'Minimum gift value', 'USD, Telegram\'s value estimate', 'number', 0.01],
   ['dailyLimit', 'Offers per day', 'spread evenly across the day', 'number', 1],
@@ -690,8 +964,11 @@ async function renderAccounts(view) {
     for (const [k] of SETTING_FIELDS) body[k] = f.elements[k].value;
     body.dryRun = f.elements.dryRun.checked;
     body.skipPaidMessageUsers = f.elements.skipPaidMessageUsers.checked;
+    body.autoRelist = f.elements.autoRelist.checked;
     if (a.settings.dryRun && !body.dryRun
       && !await confirmDlg('Turn off dry run?', `The engine for "${a.label}" will send REAL offers of ${body.priceStars} Stars to gift owners.`, 'Go live', true)) return;
+    if (!a.settings.autoRelist && body.autoRelist
+      && !await confirmDlg('Turn on auto-sell?', `Gifts "${a.label}" buys through accepted offers from now on, including offers you send by hand in the Telegram app, will be listed for sale ${body.relistDiscountPct}% below the cheapest Stars listing of the same gift, as soon as Telegram allows. Telegram keeps a fee when a gift sells.`, 'Turn on')) return;
     await api(`/api/accounts/${a.id}/settings`, { method: 'PATCH', body });
     toast('Settings saved');
     renderAccounts(view);
@@ -756,11 +1033,17 @@ function accountCard(a) {
         <input type="checkbox" class="switch" id="dr-${a.id}" name="dryRun" ${s.dryRun ? 'checked' : ''} ${dis}></div>
       <div class="set-row"><label for="sp-${a.id}">Skip paid-message owners<span class="desc">Never pay extra Stars to send an offer</span></label>
         <input type="checkbox" class="switch" id="sp-${a.id}" name="skipPaidMessageUsers" ${s.skipPaidMessageUsers ? 'checked' : ''} ${dis}></div>
-      <div class="set-grid">${SETTING_FIELDS.map(([k, label, desc, type, stepv]) => `<div class="set-row">
+      <div class="set-row"><label for="ar-${a.id}"><b>Auto-sell bought gifts</b><span class="desc">List gifts bought through accepted offers ${esc(s.relistDiscountPct)}% below the cheapest Stars listing, when Telegram allows resale</span></label>
+        <input type="checkbox" class="switch" id="ar-${a.id}" name="autoRelist" ${s.autoRelist ? 'checked' : ''} ${dis}></div>
+      <div class="set-grid">${SETTING_FIELDS.map(([k, label, desc, type, extra]) => `<div class="set-row">
         <label for="${k}-${a.id}">${esc(label)}<span class="desc">${esc(desc)}</span></label>
         ${type === 'duration'
           ? `<select id="${k}-${a.id}" name="${k}" ${dis}>${S.durations.map((h) => `<option value="${h}" ${h === s[k] ? 'selected' : ''}>${h} hours</option>`).join('')}</select>`
-          : `<input id="${k}-${a.id}" name="${k}" type="number" step="${stepv}" value="${esc(s[k])}" ${dis}>`}</div>`).join('')}</div>
+          : type === 'select'
+            ? `<select id="${k}-${a.id}" name="${k}" class="wide" ${dis}>${extra.map(([v, l]) => `<option value="${v}" ${v === s[k] ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`
+            : type === 'text'
+              ? `<input id="${k}-${a.id}" name="${k}" type="text" value="${esc(s[k])}" placeholder="@username" autocomplete="off" ${dis}>`
+              : `<input id="${k}-${a.id}" name="${k}" type="number" step="${extra}" value="${esc(s[k])}" ${dis}>`}</div>`).join('')}</div>
       ${canSet ? '<div style="padding:8px 16px 16px"><button class="btn primary">Save settings</button></div>' : ''}
     </form>
     ${(a.access.owner || has('accounts.all')) ? `<div style="border-top:8px solid var(--bg);padding:14px 16px 16px">
@@ -807,7 +1090,7 @@ async function renderCollections(view) {
     </div>
     <div class="card flush">
       <div class="section-title">Collections · ${int(valid.length)}${invalid ? ` <span class="muted small">(${invalid} names not found)</span>` : ''}</div>
-      <p class="hint" style="padding:0 16px">The engine samples random gifts from enabled collections whose floor is at least each account's "Collection floor filter".</p>
+      <p class="hint" style="padding:0 16px">Used only by accounts whose <b>Find targets by</b> is <i>Random catalog gifts</i>: the engine then samples random gifts from enabled collections whose floor is at least the account's "Collection floor filter". Accounts set to <i>Username targets</i> check imported usernames instead.</p>
       <div class="list">${rows || emptyState('grid', 'No collections yet. Tap "Sync all", or start an engine and it will sync on its own.')}</div>
     </div>`;
   const accId = () => $('#col-acc')?.value;

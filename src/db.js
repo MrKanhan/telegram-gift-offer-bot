@@ -143,6 +143,54 @@ CREATE TABLE IF NOT EXISTS app_state (
 );
 `);
 
+// Username targets: Telegram usernames imported by the user. The engine checks
+// each one once (its profile's upgraded gifts) and remembers the result.
+// Gifts bought through accepted offers, and their resale.
+db.exec(`
+CREATE TABLE IF NOT EXISTS targets (
+  id          INTEGER PRIMARY KEY,
+  account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  username    TEXT NOT NULL COLLATE NOCASE,
+  status      TEXT NOT NULL DEFAULT 'pending',  -- pending | gifts | no_gifts | not_found | not_user | error
+  tg_user_id  INTEGER,
+  name        TEXT,
+  upgraded    INTEGER,                          -- upgraded gifts visible on the profile
+  eligible    INTEGER,                          -- of those, how many pass the offer filters
+  error       TEXT,
+  created_at  INTEGER NOT NULL,
+  checked_at  INTEGER,
+  UNIQUE (account_id, username)
+);
+CREATE INDEX IF NOT EXISTS targets_acc_status ON targets(account_id, status, id);
+
+CREATE TABLE IF NOT EXISTS holdings (
+  id               INTEGER PRIMARY KEY,
+  account_id       INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  gift_name        TEXT NOT NULL,
+  gift_title       TEXT,
+  received_gift_id TEXT,
+  offer_id         INTEGER,
+  seller_tg_id     INTEGER,
+  buy_stars        INTEGER NOT NULL,
+  star_usd_rate    REAL NOT NULL,
+  bought_at        INTEGER NOT NULL,
+  status           TEXT NOT NULL,   -- waiting | listed | sold | kept | gone | failed
+  force_list       INTEGER NOT NULL DEFAULT 0,
+  floor_stars      INTEGER,
+  list_stars       INTEGER,
+  listed_at        INTEGER,
+  next_try_at      INTEGER,
+  attempts         INTEGER NOT NULL DEFAULT 0,
+  sold_at          INTEGER,
+  sold_net_stars   INTEGER,         -- Stars received after Telegram's fee
+  fee_stars        INTEGER,         -- Telegram's commission on the sale
+  buyer_tg_id      INTEGER,
+  sale_tx_id       TEXT,
+  note             TEXT
+);
+CREATE INDEX IF NOT EXISTS holdings_acc_status ON holdings(account_id, status);
+`);
+
 // Additive migrations for databases created by earlier versions.
 const accountCols = new Set(db.prepare('PRAGMA table_info(accounts)').all().map((c) => c.name));
 for (const [col, type] of [
@@ -151,6 +199,10 @@ for (const [col, type] of [
   ['auth_prompt', 'TEXT'], ['auth_answer', 'TEXT'], ['auth_error', 'TEXT'],
 ]) {
   if (!accountCols.has(col)) db.exec(`ALTER TABLE accounts ADD COLUMN ${col} ${type}`);
+}
+// gifts.via = 'profile' when the gift was found on its owner's profile (username targets).
+if (!new Set(db.prepare('PRAGMA table_info(gifts)').all().map((c) => c.name)).has('via')) {
+  db.exec('ALTER TABLE gifts ADD COLUMN via TEXT');
 }
 
 const getState = (key) => db.prepare('SELECT value FROM app_state WHERE key = ?').get(key)?.value ?? null;

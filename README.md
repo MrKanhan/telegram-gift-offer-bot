@@ -39,7 +39,7 @@
 
 ## Overview
 
-Gift Offer Desk finds Telegram collectible gifts that are **worth at least $25** and are **held, not listed for sale**. It sends the owner Telegram's native **"Offer to Buy"** at a fixed price (125 Stars by default), the same offer a user can send by hand from a gift's menu.
+Gift Offer Desk checks the Telegram **usernames you import** for collectible gifts that are **worth at least $25** and are **held, not listed for sale**. It sends the owner Telegram's native **"Offer to Buy"** at a fixed price (125 Stars by default), the same offer a user can send by hand from a gift's menu. When an offer is accepted, it can list the gift for sale again just below the cheapest Stars listing.
 
 It runs continuously and paces offers through the day. It stops when the Star balance runs out and resumes when it is topped up. It tracks every offer until it is accepted, rejected or expired, and reports acceptance rate, Stars spent and profit.
 
@@ -51,7 +51,7 @@ The bot signs in as a regular Telegram **user account** through [TDLib](https://
 
 | | |
 |---|---|
-| **Gift discovery** | Samples random gifts from collections whose floor price clears a threshold. No manual searching. |
+| **Username targets** | Checks the usernames you import, one at a time, for upgraded gifts on their profiles. Each username is checked only once, even across restarts. A random catalog mode is still available. |
 | **Value filter** | Keeps only gifts Telegram values at the minimum or more (default **$25**), using Telegram's own estimate. |
 | **Holder-only targeting** | Skips gifts listed for sale, owners who disabled offers, hidden owners, channels, and gifts held in a TON wallet. |
 | **Fixed price** | Every offer is exactly the configured price (default **125 Stars**). Owners who charge Stars to receive messages are skipped. |
@@ -60,20 +60,36 @@ The bot signs in as a regular Telegram **user account** through [TDLib](https://
 | **Star budget** | Checks the balance before every offer. Reserves Stars for pending offers when Telegram does not hold them. Pauses with *Waiting for Stars* and resumes on its own. |
 | **Offer lifetime** | **12 hours** by default. Telegram allows 6, 12, 24, 36, 48 or 72 hours. |
 | **Dry run** | On by default. Finds targets and logs what it *would* offer without sending anything. |
+| **Auto-sell** | Off by default. Lists gifts bought through accepted offers 10% below the cheapest Stars listing of the same gift, once Telegram allows resale. |
+
+### Username targets
+
+- Import on the **Username targets** page: paste usernames or choose a `.txt` file. One per line or comma-separated, `@` optional, `t.me` links work. The page counts valid, duplicate and invalid entries before you import.
+- The engine checks one username at a time. It resolves the username, reads the upgraded gifts on that profile, and queues the gifts that pass the value and holder rules. Offers still go out at the normal daily pace.
+- Results are saved in the database, so a checked username is never checked again, even after the engine or the app restarts. **Check "No gifts" again** and **Retry errors** re-queue on request.
+- Statuses: *Not checked*, *Has gifts*, *No gifts*, *Not found*, *Not a person* (channels, groups, bots) and *Error*.
+- Telegram limits how many usernames an account can look up. Flood waits are handled automatically, so a large list takes days.
+
+### Resale (auto-sell)
+
+- Every gift bought through an accepted offer appears on the **Resale** page, including offers you send by hand from the Telegram app.
+- With **Auto-sell bought gifts** on, the gift is listed at the **Auto-sell discount** (default 10%) below the cheapest listing of the same gift that can be bought with Stars, as soon as Telegram allows resale. TON-only listings are ignored. Example: cheapest Stars listing 600, listed at 540.
+- Gifts bought before auto-sell was turned on, and gifts you keep, are listed only with **List now**. Gifts you list yourself are never repriced.
+- Revenue counts only completed sales, read from Telegram's sale transactions: Stars received after Telegram's fee (20% at the time of writing) minus the price paid. Listed gifts are not counted.
 
 ### Tracking and reporting
 
 - Real-time status from Telegram updates, plus periodic re-checks, so answers that arrive while the app is offline are still recorded.
 - Tracking runs whenever Telegram is connected, even when the engine is stopped.
-- Profit = **value when bought** − (Stars paid × USD per Star).
-- Dashboard totals: offers sent, pending, accepted, rejected, expired, accept rate, Stars spent, value bought, profit.
+- Estimated profit per offer = **value when bought** − (Stars paid × USD per Star). Resale profit counts only sold gifts.
+- Dashboard totals: offers sent, pending, accepted, rejected, expired, accept rate, Stars spent, gifts listed for sale, gifts sold, and profit from sold gifts.
 - Daily stacked chart with hover tooltips and a table view.
 
 ### Dashboard
 
 - Telegram-style interface: Telegram Web colors in day mode, Telegram Desktop night blue in night mode.
 - Fully responsive: on phones the menu becomes a slide-in drawer and lists use the chat-list layout.
-- Numbered pagination for offers and the activity log. Cursor pagination for Telegram Star transactions.
+- Numbered pagination for offers, username targets, resale and the activity log. Cursor pagination for Telegram Star transactions.
 - Login inside the dashboard: phone, then code, then two-step verification password.
 - Multi-user: signup with admin approval, roles, per-user permissions, and sharing of Telegram accounts.
 
@@ -122,7 +138,7 @@ flowchart LR
 flowchart TD
     A[Tick] --> B{Telegram ready<br/>and no rate limit?}
     B -- no --> A
-    B -- yes --> C{Collection catalog stale?}
+    B -- yes --> C{Catalog mode and<br/>catalog stale?}
     C -- yes --> C1[Sync collections] --> A
     C -- no --> D{Time for next offer?}
     D -- yes --> E{Daily limit left<br/>and Stars available?}
@@ -134,11 +150,11 @@ flowchart TD
     H -- yes --> I[sendGiftPurchaseOffer<br/>125 ★ · 12 h]
     I --> J[Schedule next offer<br/>spread across the day] --> A
     D -- no --> K{Queue below target?}
-    K -- yes --> L[Look up a random gift<br/>from an eligible collection] --> A
+    K -- yes --> L[Check the next username's gifts<br/>catalog mode: a random gift] --> A
     K -- no --> A
 ```
 
-A separate tracker reads offer status from Telegram's service messages and from gift ownership. It runs whenever the account is connected.
+A separate tracker reads offer status from Telegram's service messages and from gift ownership. It also lists bought gifts for sale when auto-sell is on, and records sales from Telegram's Star transactions. It runs whenever the account is connected.
 
 ## Requirements
 
@@ -151,8 +167,8 @@ A separate tracker reads offer status from Telegram's service messages and from 
 ## Quick start
 
 ```bash
-git clone https://github.com/MrKanhan/gift-offer-desk.git
-cd gift-offer-desk
+git clone https://github.com/MrKanhan/telegram-gift-offer-bot.git
+cd telegram-gift-offer-bot
 npm install
 npm start
 ```
@@ -162,7 +178,8 @@ Open **http://127.0.0.1:3000**, then:
 1. **Sign up.** The first account becomes the administrator.
 2. Open **Telegram accounts**. Add a label, phone number, `api_id` and `api_hash`, then click **Connect**.
 3. Enter the login code (and your two-step verification password, if you have one) in the dashboard.
-4. Click **Start engine**. It starts in dry run and syncs the collection catalog on its own.
+4. Open **Username targets** and import the usernames to check.
+5. Click **Start engine**. It starts in dry run.
 
 ## First-run checklist
 
@@ -170,6 +187,7 @@ Complete these before turning dry run off.
 
 - [ ] **Check the value units.** On **Collections**, run *Check gift* on a gift you know the value of (for example `DeskCalendar-1350`, which the Telegram app shows as ~$10). `interpreted_usd` must match. If it is off by 100×, adjust **Value units per USD**.
 - [ ] **Check the minimum offer.** On the account card, compare *Telegram minimum offer* with your price. A red banner appears if your price is too low.
+- [ ] **Check that gifts are visible.** Telegram may hide gift lists from a new login for about 7 days. Set **Canary username** to a profile you know shows gifts; checks pause until it does.
 - [ ] **Review the targets.** Leave dry run on for a few hours, then review **Offers → Dry run** to confirm the targets are what you want.
 - [ ] **Start small.** Set a conservative **Offers per day** (20–30) for the first live days.
 - [ ] **Go live.** Turn off **Dry run** and save. You will be asked to confirm.
@@ -197,13 +215,17 @@ Set per Telegram account under **Telegram accounts → Offer settings**.
 | Setting | Default | Description |
 |---|---|---|
 | Dry run | **on** | Log targets without sending offers |
+| Find targets by | Username targets | *Username targets*: profiles of imported usernames. *Random catalog gifts*: random gifts from enabled collections |
+| Canary username | empty | Optional profile known to show gifts. Checks pause while Telegram shows it none |
+| Auto-sell bought gifts | **off** | List gifts bought through accepted offers |
+| Auto-sell discount | `10` % | Below the cheapest Stars listing of the same gift |
 | Offer price | `125` | Stars per offer |
 | Minimum gift value | `$25` | Telegram's value estimate for the gift |
 | Offers per day | `120` | Spread evenly across the remaining day |
 | Max offers per owner | `3` | Lifetime, per Telegram account |
 | Offer lifetime | `12 h` | 6 / 12 / 24 / 36 / 48 / 72 |
 | Re-offer cooldown | `72 h` | Per gift and per owner |
-| Collection floor filter | `$20` | Only scan collections whose floor is at least this |
+| Collection floor filter | `$20` | Catalog mode only: scan collections whose floor is at least this |
 | USD per Star | `0.015` | Used for cost and profit figures only |
 | Value units per USD | `100` | Scale of Telegram's `value_usd_amount` (100 = cents) |
 | Lookup delay | `8 s` | Base delay between gift lookups (jittered) |
@@ -224,6 +246,7 @@ Set per Telegram account under **Telegram accounts → Offer settings**.
 | `engine.control`: start and stop engines | ✓ | ✓ | |
 | `settings.edit`: change offer settings | ✓ | ✓ | |
 | `collections.manage`: sync and enable collections | ✓ | ✓ | |
+| `targets.manage`: import usernames, list bought gifts for sale | ✓ | ✓ | |
 | `accounts.all`: see and control every account | ✓ | | |
 | `users.manage`: approve users, roles, permissions | ✓ | | |
 
@@ -331,8 +354,8 @@ gift-offer-desk/
 │   ├── cron.js        # Cron-mode worker: one bounded run, then exit
 │   ├── manager.js     # TDLib sessions + engines per account (always-on or on demand)
 │   ├── telegram.js    # TDLib client wrapper: login flow, flood control, Star balance
-│   ├── engine.js      # Discovery, pacing, budget, sending, status tracking
-│   ├── gifts.js       # Gift eligibility rules, collection catalog sync
+│   ├── engine.js      # Username checks, pacing, budget, sending, tracking, auto-sell
+│   ├── gifts.js       # Gift eligibility, profile gifts, Stars floor, catalog sync
 │   ├── lock.js        # Cross-process locks in SQLite (web app ↔ cron)
 │   ├── config.js      # Permissions, role presets, default settings
 │   ├── env.js         # .env loader and run mode
@@ -359,7 +382,11 @@ All endpoints are JSON and need a session cookie. Mutating requests must send `C
 | `PATCH` | `/api/accounts/:id/settings` | `settings.edit` | Engine settings |
 | `POST` | `/api/accounts/:id/engine` | `engine.control` | `{ "action": "start" \| "stop" }` |
 | `GET` | `/api/accounts/:id/transactions` | `dashboard.view` | Star transactions (cursor `offset`) |
-| `GET` | `/api/stats` | `dashboard.view` | Totals and daily series |
+| `GET` `DELETE` | `/api/accounts/:id/targets` | `dashboard.view` / `targets.manage` | Username targets (`status`, `q`, `limit`, `offset`); delete by status |
+| `POST` | `/api/accounts/:id/targets/import` · `/requeue` | `targets.manage` | Import `{ "text": "..." }`; re-check by status |
+| `GET` | `/api/holdings` | `dashboard.view` | Bought gifts and resale totals (`status`, `limit`, `offset`) |
+| `POST` | `/api/holdings/:id/list` · `/keep` | `targets.manage` | List a bought gift now, or keep it |
+| `GET` | `/api/stats` | `dashboard.view` | Totals, resale totals and daily series |
 | `GET` | `/api/offers` | `offers.view` | Offers (`status`, `q`, `limit`, `offset`) |
 | `GET` | `/api/logs` | `logs.view` | Activity log (`level`, `q`, `limit`, `offset`) |
 | `GET` `POST` `PATCH` | `/api/collections[...]` | `collections.manage` | Collection catalog |
@@ -383,6 +410,7 @@ All endpoints are JSON and need a session cookie. Mutating requests must send `C
 - **Acceptance rate.** 125 Stars is about $2 for a gift worth $25 or more, so expect most offers to be declined.
 - **Star holding.** Telegram does not document whether Stars are held while an offer is open. The engine measures this after its first live offer, and until then it reserves Stars itself.
 - **Wallet-held gifts.** Gifts held in a TON wallet cannot receive in-app offers, so discovery uses the Telegram API rather than on-chain data.
+- **Username lookups.** Telegram limits how many usernames one account can resolve. Large lists take days; lowering *Lookup delay* only causes longer flood waits.
 - **Seed list.** The collection seed list contains well-known collection names. Names that don't exist are marked *not found* automatically, and new collections are discovered from Telegram.
 
 ## Troubleshooting
@@ -393,7 +421,9 @@ All endpoints are JSON and need a session cookie. Mutating requests must send `C
 | Engine shows **Rate limited** | Telegram flood wait. The engine pauses on its own. Raise *Lookup delay* if it keeps happening. |
 | **Waiting for Stars** | Balance minus reserved Stars is below the price. Top up Stars; the engine resumes on its own. |
 | **Price below minimum** banner | Telegram's `gift_resale_star_count_min` is above your price. |
-| No targets found | Lower *Collection floor filter*, enable more collections, or run *Sync all*. |
+| Every username shows **No gifts** | Telegram hides gift lists from a new login for about 7 days. Set a *Canary username*, wait, then click **Check "No gifts" again**. |
+| Bought gift stays **Waiting** | Telegram blocks resale until the gift's resale date, shown in its note. It is listed automatically after that. |
+| No targets found (catalog mode) | Lower *Collection floor filter*, enable more collections, or run *Sync all*. |
 | Values look 100× off | Adjust *Value units per USD* (see the first-run checklist). |
 | "the cron job has not run" banner | Cron mode: check the cron command path and `cron.log`. Run the command by hand over SSH to see errors. |
 | "The background cron job is using this Telegram account" | Cron mode: a run is busy with that account. Try again in a few seconds. |

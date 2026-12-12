@@ -7,7 +7,7 @@ const session = require('express-session');
 const bcrypt = require('bcryptjs');
 const { rateLimit } = require('express-rate-limit');
 const { db, log, DATA_DIR, setState } = require('./db');
-const { PERMISSIONS, ROLE_PRESETS, DEFAULT_SETTINGS, ALLOWED_DURATIONS_H, normalizeSettings } = require('./config');
+const { PERMISSIONS, ROLE_PRESETS, DEFAULT_SETTINGS, ALLOWED_DURATIONS_H, normalizeSettings, parseUsernames } = require('./config');
 const manager = require('./manager');
 const { TgSession } = require('./telegram');
 const { evaluateGift, saveGift, syncCollections, syncOneCollection } = require('./gifts');
@@ -54,7 +54,10 @@ app.use((req, res, next) => {
   });
   next();
 });
-app.use(express.json({ limit: '100kb' }));
+// Username lists can be large text files; every other request stays small.
+const jsonSmall = express.json({ limit: '100kb' });
+const jsonLarge = express.json({ limit: '25mb' });
+app.use((req, res, next) => (/^\/api\/accounts\/\d+\/targets\/import$/.test(req.path) ? jsonLarge : jsonSmall)(req, res, next));
 app.use(session({
   store: new SqliteStore(),
   secret: sessionSecret(),
@@ -276,10 +279,18 @@ app.post('/api/accounts/:id/logout', requireAuth, requirePerm('accounts.own'), h
 app.patch('/api/accounts/:id/settings', requireAuth, requirePerm('settings.edit'), h(async (req, res) => {
   const acc = loadAccount(req, { control: true });
   const before = normalizeSettings(JSON.parse(acc.settings || '{}'));
-  const next = normalizeSettings(req.body || {}, before);
+  const { autoRelistSince: _fromClient, ...input } = req.body || {}; // server-managed, never from the client
+  const next = normalizeSettings(input, before);
+  // Auto-sell applies to gifts bought from now on; older ones are listed only with "List now".
+  if (next.autoRelist && !before.autoRelist) next.autoRelistSince = Date.now();
   db.prepare('UPDATE accounts SET settings = ? WHERE id = ?').run(JSON.stringify(next), acc.id);
   if (before.dryRun !== next.dryRun) log(acc.id, 'warn', `${req.user.username} switched to ${next.dryRun ? 'DRY RUN' : 'LIVE mode, real offers will be sent'}`);
   else log(acc.id, 'info', `${req.user.username} changed settings`);
+  if (before.autoRelist !== next.autoRelist) {
+    log(acc.id, 'info', next.autoRelist
+      ? `${req.user.username} turned on auto-sell: gifts bought through accepted offers from now on are listed ${next.relistDiscountPct}% below the cheapest Stars listing`
+      : `${req.user.username} turned off auto-sell`);
+  }
   res.json({ account: publicAccount(db.prepare('SELECT * FROM accounts WHERE id = ?').get(acc.id), req.user) });
 }));
 
@@ -330,6 +341,7 @@ app.get('/api/stats', requireAuth, requirePerm('dashboard.view'), (req, res) => 
     FROM offers WHERE account_id IN (${inList(ids)}) AND dry_run = ? AND sent_at >= ? GROUP BY day, status ORDER BY day`)
     .all(dry, startOfDay() - (days - 1) * 86400e3);
   res.json({
+    resale: resaleTotals(ids),
     totals: {
       sent: n('pending') + n('accepted') + n('rejected') + n('expired') + n('sending'),
       pending: n('pending') + n('sending'), accepted: n('accepted'), rejected: n('rejected'),
@@ -408,6 +420,113 @@ app.get('/api/accounts/:id/transactions', requireAuth, requirePerm('dashboard.vi
       return { id: t.id, date: t.date * 1000, stars: amt, is_refund: !!t.is_refund, type: describeTxType(t.type), gift, peer };
     }),
   });
+}));
+
+// --------------------------------------------------------- username targets
+const TARGET_STATUSES = ['pending', 'gifts', 'no_gifts', 'not_found', 'not_user', 'error'];
+
+app.get('/api/accounts/:id/targets', requireAuth, requirePerm('dashboard.view'), (req, res) => {
+  const acc = loadAccount(req);
+  const counts = Object.fromEntries(TARGET_STATUSES.map((s) => [s, 0]));
+  for (const r of db.prepare('SELECT status, COUNT(*) AS n FROM targets WHERE account_id = ? GROUP BY status').all(acc.id)) counts[r.status] = r.n;
+  counts.all = Object.values(counts).reduce((a, b) => a + b, 0);
+  const where = ['t.account_id = ?']; const params = [acc.id];
+  if (TARGET_STATUSES.includes(req.query.status)) { where.push('t.status = ?'); params.push(req.query.status); }
+  if (req.query.q) { where.push('(t.username LIKE ? OR t.name LIKE ?)'); params.push(`%${req.query.q}%`, `%${req.query.q}%`); }
+  const limit = Math.min(500, Number(req.query.limit) || 50);
+  const offset = Math.max(0, Number(req.query.offset) || 0);
+  const total = db.prepare(`SELECT COUNT(*) AS n FROM targets t WHERE ${where.join(' AND ')}`).get(...params).n;
+  const order = req.query.status === 'pending' ? 't.id' : 'COALESCE(t.checked_at, 0) DESC, t.id';
+  const rows = db.prepare(`SELECT t.*, (SELECT COUNT(*) FROM offers o WHERE o.account_id = t.account_id AND o.owner_tg_id = t.tg_user_id
+      AND o.dry_run = 0 AND o.status != 'failed') AS offers
+    FROM targets t WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ? OFFSET ?`).all(...params, limit, offset);
+  const found = db.prepare('SELECT COALESCE(SUM(upgraded), 0) AS u, COALESCE(SUM(eligible), 0) AS e FROM targets WHERE account_id = ?').get(acc.id);
+  const offersSent = db.prepare(`SELECT COUNT(*) AS n FROM offers WHERE account_id = ? AND dry_run = 0 AND status != 'failed'
+    AND owner_tg_id IN (SELECT tg_user_id FROM targets WHERE account_id = ? AND tg_user_id IS NOT NULL)`).get(acc.id, acc.id).n;
+  res.json({ counts, total, targets: rows, upgradedFound: found.u, eligibleFound: found.e, offersSent });
+});
+
+app.post('/api/accounts/:id/targets/import', requireAuth, requirePerm('targets.manage'), h(async (req, res) => {
+  const acc = loadAccount(req, { control: true });
+  const { valid, invalid, duplicates } = parseUsernames(req.body.text);
+  if (!valid.length) throw fail(400, invalid.length ? `No valid usernames found (${invalid.length} invalid, e.g. "${invalid[0]}")` : 'No usernames found. Put one per line, or separate them with commas.');
+  const ins = db.prepare('INSERT OR IGNORE INTO targets (account_id, username, created_at) VALUES (?, ?, ?)');
+  const now = Date.now();
+  let added = 0;
+  db.transaction(() => { for (const u of valid) added += ins.run(acc.id, u, now).changes; })();
+  const total = db.prepare('SELECT COUNT(*) AS n FROM targets WHERE account_id = ?').get(acc.id).n;
+  log(acc.id, 'info', `${req.user.username} imported ${added} new username(s); ${valid.length - added} were already in the list, ${invalid.length} invalid`);
+  res.json({ found: valid.length, added, already: valid.length - added, duplicates, invalid: invalid.length, invalidSamples: invalid.slice(0, 10), total });
+}));
+
+app.post('/api/accounts/:id/targets/requeue', requireAuth, requirePerm('targets.manage'), h(async (req, res) => {
+  const acc = loadAccount(req, { control: true });
+  const which = String(req.body.status || '');
+  const statuses = which === 'checked' ? ['gifts', 'no_gifts', 'error'] : ['gifts', 'no_gifts', 'error', 'not_found'].includes(which) ? [which] : null;
+  if (!statuses) throw fail(400, 'status must be gifts, no_gifts, error, not_found or checked');
+  const r = db.prepare(`UPDATE targets SET status = 'pending', error = NULL WHERE account_id = ? AND status IN (${statuses.map(() => '?').join(',')})`)
+    .run(acc.id, ...statuses);
+  log(acc.id, 'info', `${req.user.username} queued ${r.changes} username(s) to be checked again`);
+  res.json({ requeued: r.changes });
+}));
+
+app.delete('/api/accounts/:id/targets', requireAuth, requirePerm('targets.manage'), h(async (req, res) => {
+  const acc = loadAccount(req, { control: true });
+  const which = String(req.body.status || 'all');
+  if (which !== 'all' && !TARGET_STATUSES.includes(which)) throw fail(400, 'Unknown status');
+  const r = which === 'all'
+    ? db.prepare('DELETE FROM targets WHERE account_id = ?').run(acc.id)
+    : db.prepare('DELETE FROM targets WHERE account_id = ? AND status = ?').run(acc.id, which);
+  log(acc.id, 'info', `${req.user.username} removed ${r.changes} username(s)${which === 'all' ? '' : ` with status ${which}`}`);
+  res.json({ removed: r.changes });
+}));
+
+// ------------------------------------------------------------------- resale
+/** Profit counts only gifts that have sold: Stars received (after Telegram's fee) − Stars paid. */
+function resaleTotals(ids) {
+  const rows = db.prepare(`SELECT status, COUNT(*) AS n, COALESCE(SUM(buy_stars), 0) AS buy, COALESCE(SUM(sold_net_stars), 0) AS net,
+      COALESCE(SUM(fee_stars), 0) AS fee, COALESCE(SUM(list_stars), 0) AS list,
+      COALESCE(SUM((COALESCE(sold_net_stars, 0) - buy_stars) * star_usd_rate * 100), 0) AS profit_cents
+    FROM holdings WHERE account_id IN (${inList(ids)}) GROUP BY status`).all();
+  const by = Object.fromEntries(rows.map((r) => [r.status, r]));
+  const sold = by.sold || { n: 0, buy: 0, net: 0, fee: 0, profit_cents: 0 };
+  return {
+    waiting: by.waiting?.n || 0, listed: by.listed?.n || 0, kept: by.kept?.n || 0, sold: sold.n,
+    problems: (by.failed?.n || 0) + (by.gone?.n || 0), listedStars: by.listed?.list || 0,
+    revenueStars: sold.net, feeStars: sold.fee, costStars: sold.buy,
+    profitStars: sold.net - sold.buy, profitCents: Math.round(sold.profit_cents),
+  };
+}
+
+app.get('/api/holdings', requireAuth, requirePerm('dashboard.view'), (req, res) => {
+  const ids = scopeIds(req);
+  const where = [`h.account_id IN (${inList(ids)})`]; const params = [];
+  const st = String(req.query.status || 'all');
+  if (['waiting', 'listed', 'sold', 'kept'].includes(st)) { where.push('h.status = ?'); params.push(st); }
+  else if (st === 'problems') where.push("h.status IN ('failed','gone')");
+  const limit = Math.min(500, Number(req.query.limit) || 25);
+  const offset = Math.max(0, Number(req.query.offset) || 0);
+  const total = db.prepare(`SELECT COUNT(*) AS n FROM holdings h WHERE ${where.join(' AND ')}`).get(...params).n;
+  const rows = db.prepare(`SELECT h.*, a.label AS account_label FROM holdings h JOIN accounts a ON a.id = h.account_id
+    WHERE ${where.join(' AND ')} ORDER BY h.id DESC LIMIT ? OFFSET ?`).all(...params, limit, offset);
+  res.json({ total, holdings: rows, totals: resaleTotals(ids) });
+});
+
+app.post('/api/holdings/:hid/:action', requireAuth, requirePerm('targets.manage'), h(async (req, res) => {
+  const hold = db.prepare('SELECT * FROM holdings WHERE id = ?').get(req.params.hid);
+  if (!hold) throw fail(404, 'Not found');
+  req.params.id = hold.account_id;
+  loadAccount(req, { control: true });
+  if (req.params.action === 'list') {
+    if (!['waiting', 'kept', 'failed'].includes(hold.status)) throw fail(400, 'Only gifts that are not listed or sold can be listed');
+    db.prepare("UPDATE holdings SET status = 'waiting', force_list = 1, next_try_at = NULL, attempts = 0, note = 'Listing requested' WHERE id = ?").run(hold.id);
+  } else if (req.params.action === 'keep') {
+    if (hold.status !== 'waiting') throw fail(400, 'Only gifts waiting to be listed can be kept');
+    db.prepare("UPDATE holdings SET status = 'kept', force_list = 0, note = 'Kept: will not be listed' WHERE id = ?").run(hold.id);
+  } else throw fail(400, 'action must be list or keep');
+  manager.get(hold.account_id).engine.kick();
+  log(hold.account_id, 'info', `${req.user.username} chose to ${req.params.action} ${hold.gift_name}`);
+  res.json({ holding: db.prepare('SELECT * FROM holdings WHERE id = ?').get(hold.id) });
 }));
 
 // -------------------------------------------------------------- collections

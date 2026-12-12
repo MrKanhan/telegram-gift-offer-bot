@@ -2,7 +2,7 @@
 const { db, log, getState, setState } = require('./db');
 const { normalizeSettings } = require('./config');
 const { floodSeconds } = require('./telegram');
-const { evaluateGift, saveGift, markGiftIneligible, syncCollections, sleep } = require('./gifts');
+const { evaluateGift, saveGift, markGiftIneligible, syncCollections, profileGifts, starsFloor, sleep, jitter } = require('./gifts');
 
 const TICK_MS = 5000;
 const TRACK_EVERY_MS = 3 * 60e3;
@@ -35,6 +35,7 @@ class Engine {
     this.lastTrackAt = 0;
     this.syncing = false;
     this.scannedThisRun = 0;
+    this.ownCache = null; // our own upgraded gifts, briefly cached
 
     session.on('message', (m) => this._onMessage(m));
     session.on('messageContent', (u) => this._onMessageContent(u));
@@ -63,10 +64,16 @@ class Engine {
     if (Date.now() - this.lastTrackAt < TRACK_EVERY_MS) return;
     this.tracking = true;
     this.lastTrackAt = Date.now();
-    try { await this.trackPending(this.settings()); } catch (e) {
+    try {
+      await this.trackPending();
+      await this.resaleTick();
+    } catch (e) {
       if (!floodSeconds(e)) log(this.accountId, 'error', `Tracking error: ${e.message}`);
     } finally { this.tracking = false; }
   }
+
+  /** Run the tracking and resale pass soon (worker mode). */
+  kick() { this.lastTrackAt = 0; }
 
   dispose() {
     this.stop(false);
@@ -112,12 +119,13 @@ class Engine {
     db.prepare('UPDATE accounts SET last_run_at = ? WHERE id = ?').run(Date.now(), this.accountId);
     if (s.flooded) { this._set('flood_wait', `Telegram rate limit until ${new Date(s.floodUntil).toLocaleTimeString()}`); return; }
     await this.trackPending().catch((e) => { if (!floodSeconds(e)) log(this.accountId, 'error', `Tracking error: ${e.message}`); });
+    await this.resaleTick().catch((e) => { if (!floodSeconds(e)) log(this.accountId, 'error', `Resale error: ${e.message}`); });
     if (!this.running) return;
 
     let settings = this.settings();
     const syncRequested = getState('sync_requested') === '1';
     const stale = !db.prepare('SELECT 1 FROM collections WHERE valid = 1 AND last_synced > ?').get(Date.now() - 24 * 3600e3);
-    if (syncRequested || stale || !this._scanCollections(settings).length) {
+    if (syncRequested || (settings.discovery === 'catalog' && (stale || !this._scanCollections(settings).length))) {
       this._set('syncing', 'Refreshing the gift collection catalog');
       // Resumable: skip collections already refreshed since the request (or in the last 12 h).
       const syncedBefore = syncRequested
@@ -130,18 +138,20 @@ class Engine {
     while (Date.now() < deadline - 5e3 && !shouldYield() && this.running) {
       if (s.flooded) { this._set('flood_wait', `Telegram rate limit until ${new Date(s.floodUntil).toLocaleTimeString()}`); break; }
       settings = this.settings();
-      const collections = this._scanCollections(settings);
+      const catalog = settings.discovery === 'catalog';
+      const collections = catalog ? this._scanCollections(settings) : [];
       try {
         if (Date.now() >= this.nextSendAt) {
           await this.trySend(settings);
           continue;
         }
         const queue = this._candidateCount(settings);
-        if (queue < QUEUE_TARGET && collections.length) {
-          await this.scanOne(settings, collections);
-        } else if (this.nextSendAt > deadline) {
-          break; // nothing useful left to do in this run
+        let scanned = false;
+        if (queue < QUEUE_TARGET) {
+          if (!catalog) scanned = await this.scanTarget(settings);
+          else if (collections.length) { await this.scanOne(settings, collections); scanned = true; }
         }
+        if (!scanned && this.nextSendAt > deadline) break; // nothing useful left to do in this run
       } catch (e) {
         if (!floodSeconds(e)) log(this.accountId, 'error', `Engine error: ${e.message}`);
       }
@@ -160,21 +170,25 @@ class Engine {
       if (!s.ready) { this._set('waiting_telegram', 'Telegram account is not connected'); return; }
       if (s.flooded) { this._set('flood_wait', `Telegram rate limit until ${new Date(s.floodUntil).toLocaleTimeString()}`); return; }
       const settings = this.settings();
-      const collections = this._scanCollections(settings);
-      const stale = !db.prepare('SELECT 1 FROM collections WHERE valid = 1 AND last_synced > ?').get(Date.now() - 24 * 3600e3);
-      if ((collections.length === 0 || stale) && !this.syncing) {
-        this.syncing = true;
-        this._set('syncing', 'Refreshing the gift collection catalog');
-        try { await syncCollections(s, settings, { onlyStale: collections.length > 0 }); } finally { this.syncing = false; }
-        return;
+      const catalog = settings.discovery === 'catalog';
+      const collections = catalog ? this._scanCollections(settings) : [];
+      if (catalog) {
+        const stale = !db.prepare('SELECT 1 FROM collections WHERE valid = 1 AND last_synced > ?').get(Date.now() - 24 * 3600e3);
+        if ((collections.length === 0 || stale) && !this.syncing) {
+          this.syncing = true;
+          this._set('syncing', 'Refreshing the gift collection catalog');
+          try { await syncCollections(s, settings, { onlyStale: collections.length > 0 }); } finally { this.syncing = false; }
+          return;
+        }
       }
 
       if (Date.now() >= this.nextSendAt) await this.trySend(settings);
       if (this.status === 'sending') return;
 
       const queue = this._candidateCount(settings);
-      if (queue < QUEUE_TARGET && Date.now() >= this.nextScanAt && collections.length) {
-        await this.scanOne(settings, collections);
+      if (queue < QUEUE_TARGET && Date.now() >= this.nextScanAt) {
+        if (!catalog) await this.scanTarget(settings);
+        else if (collections.length) await this.scanOne(settings, collections);
         this.nextScanAt = Date.now() + Math.round(settings.scanDelaySec * 1000 * (0.7 + Math.random() * 0.8));
       }
     } catch (e) {
@@ -326,13 +340,28 @@ class Engine {
 
     this._set('sending', `Checking ${cand.name} before sending`);
     // Re-check the gift right before offering: owner, sale status and value may have changed.
-    let gift;
-    try { gift = await s.invoke({ _: 'getUpgradedGift', name: cand.name }); } catch (e) {
+    // A gift found on a profile is re-read from that profile: a lookup by name can hide the owner.
+    let gift; let ev;
+    try {
+      if (cand.via === 'profile') {
+        const { gifts } = await profileGifts(s, cand.owner_tg_id);
+        gift = gifts.find((x) => x.gift.name === cand.name)?.gift;
+        if (!gift) {
+          markGiftIneligible(cand.name, "no longer on the owner's profile");
+          this.nextSendAt = Date.now() + 5e3; return;
+        }
+        ev = evaluateGift(gift, settings, s.me?.id, cand.owner_tg_id);
+        if (!ev.ownerName) ev.ownerName = cand.owner_name || '';
+        saveGift(gift, ev, 'profile');
+      } else {
+        gift = await s.invoke({ _: 'getUpgradedGift', name: cand.name });
+        ev = evaluateGift(gift, settings, s.me?.id);
+        saveGift(gift, ev);
+      }
+    } catch (e) {
       if (!floodSeconds(e)) markGiftIneligible(cand.name, `lookup failed: ${e.message}`);
       this.nextSendAt = Date.now() + 5e3; return;
     }
-    const ev = evaluateGift(gift, settings, s.me?.id);
-    saveGift(gift, ev);
     if (!ev.eligible) { this.nextSendAt = Date.now() + 5e3; return; }
 
     const ownerId = ev.ownerId;
@@ -440,6 +469,17 @@ class Engine {
     }
     // The bought gift arriving in our account also means "accepted".
     if (c._ === 'messageUpgradedGift' && c.gift?.name && !m.is_outgoing) {
+      // Bought through an offer, the bot's or one sent by hand in the Telegram app: track it for resale.
+      if (c.origin?._ === 'upgradedGiftOriginOffer') {
+        const p = c.origin.price;
+        const inStars = p?._ === 'giftResalePriceStar';
+        this._recordHolding({
+          name: c.gift.name, title: c.gift.title, receivedGiftId: c.received_gift_id || null,
+          buyStars: inStars ? Number(p.star_count) || 0 : 0, note: inStars ? null : 'Paid in TON',
+          sellerId: c.sender_id?._ === 'messageSenderUser' ? c.sender_id.user_id : null,
+          boughtAt: m.date ? m.date * 1000 : Date.now(),
+        });
+      }
       const offer = db.prepare("SELECT * FROM offers WHERE account_id = ? AND gift_name = ? AND status = 'pending' AND dry_run = 0 ORDER BY id DESC LIMIT 1")
         .get(this.accountId, c.gift.name);
       if (offer) this._markAccepted(offer, c.gift).catch(() => {});
@@ -479,6 +519,10 @@ class Engine {
     if (r.changes) {
       const v = (cents ?? offer.value_cents_offer ?? 0) / 100;
       log(this.accountId, 'info', `ACCEPTED: bought ${offer.gift_name} for ${offer.price_stars} Stars, worth $${v.toFixed(2)}`);
+      this._recordHolding({
+        name: offer.gift_name, title: offer.gift_title, buyStars: offer.price_stars,
+        offerId: offer.id, sellerId: offer.owner_tg_id, boughtAt: Date.now(),
+      });
     }
   }
 
@@ -507,15 +551,264 @@ class Engine {
         if (!wantOwnerCheck || ownerLookups >= 8) continue;
         ownerLookups++;
         this.ownerCheckedAt.set(o.id, Date.now());
-        // Ownership is the ground truth: if the gift is now ours, it was accepted.
-        const gift = await s.invoke({ _: 'getUpgradedGift', name: o.gift_name });
-        if (gift.owner_id?._ === 'messageSenderUser' && gift.owner_id.user_id === s.me?.id) await this._markAccepted(o, gift);
+        // Ownership is the ground truth: if the gift is now in our account, it was accepted.
+        // (Our own gift list, not a lookup by name: that can hide the owner.)
+        const mine = (await this._ownGifts()).get(o.gift_name);
+        if (mine) await this._markAccepted(o, mine.gift);
         else if (pastExpiry) this._resolve(o, 'expired');
         await sleep(1500);
       } catch (e) {
         if (floodSeconds(e)) return;
       }
     }
+  }
+
+  // --------------------------------------------------------- username targets
+  /**
+   * Check the next imported username: resolve it, read the upgraded gifts on
+   * the profile and store each one; eligible ones become offer candidates.
+   * The result is saved, so a username is never checked twice (until requeued).
+   * Returns true if Telegram was asked about a username.
+   */
+  async scanTarget(settings) {
+    const s = this.session;
+    const t = db.prepare("SELECT * FROM targets WHERE account_id = ? AND status = 'pending' ORDER BY id LIMIT 1").get(this.accountId);
+    if (!t) {
+      if (this.status !== 'sending') this._set('searching', 'All usernames checked. Import more under Username targets.');
+      return false;
+    }
+    if (!await this._canaryOk(settings)) return false;
+    this._set('scanning', `Checking @${t.username}`);
+    const done = (f) => db.prepare(`UPDATE targets SET status = @status, tg_user_id = @uid, name = @name, upgraded = @upg,
+        eligible = @elig, error = @error, checked_at = @now WHERE id = @id`)
+      .run({ uid: null, name: null, upg: null, elig: null, error: null, ...f, id: t.id, now: Date.now() });
+
+    let chat;
+    try {
+      chat = await s.invoke({ _: 'searchPublicChat', username: t.username });
+    } catch (e) {
+      if (floodSeconds(e)) return false; // stays pending; the session waits out the limit
+      done({ status: /NOT_OCCUPIED|INVALID|not found/i.test(e.message) ? 'not_found' : 'error', error: e.message });
+      return true;
+    }
+    if (chat.type?._ !== 'chatTypePrivate') { done({ status: 'not_user', name: chat.title, error: 'A channel or group, not a person' }); return true; }
+    const userId = chat.type.user_id;
+    if (userId === s.me?.id) { done({ status: 'not_user', uid: userId, name: chat.title, error: 'This is your own account' }); return true; }
+    try {
+      const user = await s.invoke({ _: 'getUser', user_id: userId });
+      if (user.type?._ !== 'userTypeRegular') { done({ status: 'not_user', uid: userId, name: chat.title, error: 'A bot or deleted account' }); return true; }
+      const { gifts } = await profileGifts(s, userId);
+      let elig = 0;
+      for (const { gift } of gifts) {
+        const ev = evaluateGift(gift, settings, s.me?.id, userId);
+        if (!ev.ownerName) ev.ownerName = chat.title;
+        saveGift(gift, ev, 'profile');
+        if (ev.eligible) {
+          elig++;
+          log(this.accountId, 'info', `Found target ${gift.name} worth $${(ev.cents / 100).toFixed(2)} on @${t.username}'s profile`);
+        }
+      }
+      done({ status: gifts.length ? 'gifts' : 'no_gifts', uid: userId, name: chat.title, upg: gifts.length, elig });
+    } catch (e) {
+      if (floodSeconds(e)) return false;
+      done({ status: 'error', uid: userId, name: chat.title, error: e.message });
+    }
+    return true;
+  }
+
+  /**
+   * Optional canary: a username whose profile is known to show gifts. While
+   * Telegram shows this login no gifts on it (for example during the hold on
+   * a new login), checking usernames would wrongly record them as giftless.
+   */
+  async _canaryOk(settings) {
+    const name = settings.canaryUsername;
+    if (!name) return true;
+    const key = `canary:${this.accountId}`;
+    let c = null;
+    try { c = JSON.parse(getState(key) || 'null'); } catch { c = null; }
+    if (!c || c.name !== name || Date.now() - c.at > 30 * 60e3) {
+      const s = this.session;
+      try {
+        const chat = await s.invoke({ _: 'searchPublicChat', username: name });
+        if (chat.type?._ !== 'chatTypePrivate') throw new Error('not a personal account');
+        const r = await s.invoke({
+          _: 'getReceivedGifts', owner_id: { _: 'messageSenderUser', user_id: chat.type.user_id },
+          collection_id: 0, offset: '', limit: 1,
+        });
+        c = { name, at: Date.now(), ok: Number(r.total_count) > 0, error: null };
+      } catch (e) {
+        if (floodSeconds(e)) return false;
+        c = { name, at: Date.now(), ok: false, error: e.message };
+      }
+      setState(key, JSON.stringify(c));
+      if (!c.ok) {
+        log(this.accountId, 'warn', c.error
+          ? `Canary @${name} could not be checked: ${c.error}`
+          : `Canary @${name} shows no gifts to this login: username checks are paused, retrying every 30 minutes`);
+      }
+    }
+    if (!c.ok) {
+      this._set('gifts_hidden', c.error
+        ? `Canary @${name}: ${c.error}. Fix it in the account settings.`
+        : `Telegram shows this login no gifts on @${name}'s profile, so username checks are paused. Retrying every 30 minutes.`);
+    }
+    return c.ok;
+  }
+
+  // ------------------------------------------------------------------- resale
+  /** A gift bought through an accepted offer: remember it for resale and profit. */
+  _recordHolding({ name, title = null, receivedGiftId = null, buyStars, offerId = null, sellerId = null, boughtAt = Date.now(), note = null }) {
+    const open = db.prepare("SELECT id FROM holdings WHERE account_id = ? AND gift_name = ? AND status IN ('waiting','listed','kept') ORDER BY id DESC LIMIT 1")
+      .get(this.accountId, name);
+    if (open) {
+      db.prepare('UPDATE holdings SET received_gift_id = COALESCE(received_gift_id, ?), offer_id = COALESCE(offer_id, ?), seller_tg_id = COALESCE(seller_tg_id, ?) WHERE id = ?')
+        .run(receivedGiftId, offerId, sellerId, open.id);
+      return;
+    }
+    const settings = this.settings();
+    db.prepare(`INSERT INTO holdings (account_id, gift_name, gift_title, received_gift_id, offer_id, seller_tg_id, buy_stars, star_usd_rate, bought_at, status, note)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', ?)`)
+      .run(this.accountId, name, title, receivedGiftId, offerId, sellerId, buyStars, settings.starUsdRate, boughtAt, note);
+    log(this.accountId, 'info', settings.autoRelist
+      ? `Bought ${name} for ${buyStars} Stars. It will be listed ${settings.relistDiscountPct}% below the cheapest Stars listing as soon as Telegram allows.`
+      : `Bought ${name} for ${buyStars} Stars. Turn on auto-sell in the account settings, or use Resale → List now.`);
+    this.kick();
+  }
+
+  /** Our own upgraded gifts by name: { rgid, gift, nextResaleAt }. Cached briefly. */
+  async _ownGifts(maxAgeMs = 60e3) {
+    if (this.ownCache && Date.now() - this.ownCache.at < maxAgeMs) return this.ownCache.map;
+    const s = this.session;
+    const map = new Map();
+    const { gifts } = await profileGifts(s, s.me.id, 600);
+    for (const { received, gift } of gifts) {
+      map.set(gift.name, { rgid: received.received_gift_id, gift, nextResaleAt: Number(received.next_resale_date || 0) * 1000 });
+    }
+    this.ownCache = { at: Date.now(), map };
+    return map;
+  }
+
+  /**
+   * Resale pass. Runs with status tracking, also while the engine is stopped:
+   * record sales of bought gifts, then list the ones that are due.
+   */
+  async resaleTick(settings = this.settings()) {
+    const s = this.session;
+    if (!s.ready || s.flooded || !s.me) return;
+    const open = db.prepare("SELECT * FROM holdings WHERE account_id = ? AND status IN ('waiting','listed','kept')").all(this.accountId);
+    if (!open.length) return;
+    await this._trackSales(open);
+    // Auto-sell lists only gifts bought after it was turned on; "List now" sets force_list.
+    const since = settings.autoRelist ? Number(settings.autoRelistSince || 0) : Infinity;
+    const due = db.prepare("SELECT * FROM holdings WHERE account_id = ? AND status = 'waiting' AND (next_try_at IS NULL OR next_try_at <= ?)")
+      .all(this.accountId, Date.now())
+      .filter((h) => h.force_list || h.bought_at >= since);
+    if (!due.length) return;
+    const own = await this._ownGifts(0);
+    for (const h of due) {
+      if (s.flooded) return;
+      await this._listHolding(h, own.get(h.gift_name), settings);
+      await sleep(jitter(1500));
+    }
+  }
+
+  /** List one bought gift: the cheapest Stars listing of the same gift, minus relistDiscountPct. */
+  async _listHolding(h, own, settings) {
+    const s = this.session;
+    const now = Date.now();
+    const upd = (sql, ...args) => db.prepare(`UPDATE holdings SET ${sql} WHERE id = ?`).run(...args, h.id);
+    if (!own) {
+      // Not in this account (yet): the transfer may still be on its way, or it was sold or sent on by hand.
+      if (now - h.bought_at > 6 * 3600e3) {
+        upd("status = 'gone', note = ?", 'No longer in this account');
+        log(this.accountId, 'warn', `${h.gift_name} is no longer in this account; it will not be listed`);
+      } else upd('next_try_at = ?, note = ?', now + 10 * 60e3, 'Waiting for the gift to show up in this account');
+      return;
+    }
+    const rp = own.gift.resale_parameters;
+    if (rp) {
+      upd("status = 'listed', list_stars = ?, listed_at = ?, received_gift_id = ?, note = ?",
+        rp.gram_only ? null : Number(rp.star_count) || null, now, own.rgid, 'Listed outside the bot');
+      return;
+    }
+    if (own.gift.uses_on_chain_resale) {
+      upd("status = 'failed', note = ?", 'This gift resells on the TON blockchain; list it in the Telegram app');
+      return;
+    }
+    if (own.nextResaleAt > now) {
+      upd('next_try_at = ?, received_gift_id = ?, note = ?', own.nextResaleAt + 60e3, own.rgid,
+        `Telegram allows resale from ${new Date(own.nextResaleAt).toLocaleString()}`);
+      return;
+    }
+    try {
+      const floor = await starsFloor(s, own.gift.regular_gift_id, own.gift.name);
+      if (!floor) { upd('next_try_at = ?, note = ?', now + 30 * 60e3, 'No Stars listings of this gift to price against'); return; }
+      const min = Number(s.options.gift_resale_star_count_min) || 125;
+      const max = Number(s.options.gift_resale_star_count_max) || 100000;
+      const price = Math.max(min, Math.min(max, Math.floor(floor.stars * (1 - settings.relistDiscountPct / 100))));
+      await s.invoke({ _: 'setGiftResalePrice', received_gift_id: own.rgid, price: { _: 'giftResalePriceStar', star_count: price } });
+      upd("status = 'listed', floor_stars = ?, list_stars = ?, listed_at = ?, received_gift_id = ?, force_list = 0, note = NULL",
+        floor.stars, price, now, own.rgid);
+      this.ownCache = null;
+      const perMille = Number(s.options.gift_resale_star_earnings_per_mille) || 800;
+      log(this.accountId, 'info', `Listed ${h.gift_name} for ${price} Stars (cheapest Stars listing ${floor.stars}, −${settings.relistDiscountPct}%). `
+        + `If it sells you get ${Math.floor((price * perMille) / 1000)} Stars after Telegram's fee; it cost ${h.buy_stars}.`);
+    } catch (e) {
+      if (floodSeconds(e)) return;
+      const tries = h.attempts + 1;
+      if (tries >= 5) {
+        upd("status = 'failed', attempts = ?, note = ?", tries, e.message);
+        log(this.accountId, 'warn', `Could not list ${h.gift_name} for sale: ${e.message}`);
+      } else upd('attempts = ?, next_try_at = ?, note = ?', tries, now + 30 * 60e3, e.message);
+    }
+  }
+
+  /**
+   * Record sales of bought gifts from incoming Star transactions. The amount
+   * Telegram pays out is already net of its fee; the fee is taken from the
+   * transaction too. Reads only transactions newer than the last pass.
+   */
+  async _trackSales(open) {
+    const byName = new Map(open.map((h) => [h.gift_name, h]));
+    const key = `sales_seen:${this.accountId}`;
+    const seen = Number(getState(key) || 0);
+    const stopAt = Math.max(Math.min(...open.map((h) => h.bought_at)) - 3600e3, seen - 10 * 60e3);
+    let newest = seen;
+    let offset = '';
+    for (let page = 0; page < 10 && byName.size; page++) {
+      const r = await this._starTransactions('Incoming', offset);
+      let reachedOld = false;
+      for (const t of r.transactions || []) {
+        const at = t.date * 1000;
+        newest = Math.max(newest, at);
+        if (at < stopAt) { reachedOld = true; break; }
+        if (t.is_refund || t.type?._ !== 'starTransactionTypeUpgradedGiftSale') continue;
+        const h = byName.get(t.type.gift?.name);
+        if (!h || at < h.bought_at - 60e3) continue;
+        const net = Number(t.star_amount?.star_count || 0);
+        const fee = Number(t.type.commission_star_amount?.star_count || 0);
+        const res = db.prepare(`UPDATE holdings SET status = 'sold', sold_at = ?, sold_net_stars = ?, fee_stars = ?, buyer_tg_id = ?, sale_tx_id = ?, note = NULL
+          WHERE id = ? AND status IN ('waiting','listed','kept')`).run(at, net, fee, t.type.user_id || null, t.id, h.id);
+        if (res.changes) {
+          log(this.accountId, 'info', `SOLD ${h.gift_name}: +${net} Stars after Telegram's fee of ${fee}. Bought for ${h.buy_stars}, profit ${net - h.buy_stars} Stars.`);
+        }
+        byName.delete(h.gift_name);
+      }
+      if (reachedOld || !r.next_offset) break;
+      offset = r.next_offset;
+    }
+    setState(key, newest);
+  }
+
+  _starTransactions(direction, offset = '') {
+    const s = this.session;
+    const q = (type) => s.invoke({
+      _: 'getStarTransactions', owner_id: { _: 'messageSenderUser', user_id: s.me.id },
+      subscription_id: '', direction: { _: type }, offset, limit: 50,
+    });
+    // Newer TDLib names the filter transactionDirection*, older starTransactionDirection*.
+    return q(`transactionDirection${direction}`).catch((e) => (floodSeconds(e) ? Promise.reject(e) : q(`starTransactionDirection${direction}`)));
   }
 
   publicState() {
@@ -533,6 +826,8 @@ class Engine {
       queue: this._candidateCount(settings),
       sentToday: this.sentToday(settings),
       scanCollections: this._scanCollections(settings).length,
+      discovery: settings.discovery,
+      targetsPending: db.prepare("SELECT COUNT(*) AS n FROM targets WHERE account_id = ? AND status = 'pending'").get(this.accountId).n,
       budget: this.budget(settings),
     };
   }
