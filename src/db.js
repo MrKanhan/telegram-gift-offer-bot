@@ -205,6 +205,11 @@ if (!new Set(db.prepare('PRAGMA table_info(gifts)').all().map((c) => c.name)).ha
   db.exec('ALTER TABLE gifts ADD COLUMN via TEXT');
 }
 
+// targets.source = where a username came from: "import" or "@groupname".
+if (!new Set(db.prepare('PRAGMA table_info(targets)').all().map((c) => c.name)).has('source')) {
+  db.exec('ALTER TABLE targets ADD COLUMN source TEXT');
+}
+
 const getState = (key) => db.prepare('SELECT value FROM app_state WHERE key = ?').get(key)?.value ?? null;
 const setState = (key, value) => db.prepare('INSERT OR REPLACE INTO app_state (key, value) VALUES (?, ?)').run(key, value == null ? null : String(value));
 

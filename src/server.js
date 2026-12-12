@@ -9,6 +9,7 @@ const { rateLimit } = require('express-rate-limit');
 const { db, log, DATA_DIR, setState } = require('./db');
 const { PERMISSIONS, ROLE_PRESETS, DEFAULT_SETTINGS, ALLOWED_DURATIONS_H, normalizeSettings, parseUsernames } = require('./config');
 const manager = require('./manager');
+const checker = require('./checker');
 const { TgSession } = require('./telegram');
 const { evaluateGift, saveGift, syncCollections, syncOneCollection, sleep } = require('./gifts');
 const { startOfDay } = require('./engine');
@@ -424,14 +425,29 @@ app.get('/api/accounts/:id/transactions', requireAuth, requirePerm('dashboard.vi
 
 // --------------------------------------------------------- username targets
 const TARGET_STATUSES = ['pending', 'gifts', 'no_gifts', 'not_found', 'not_user', 'error'];
+// "valid" = confirmed on Telegram to be a real person (by "Check on Telegram" or the engine).
+const VALID_SQL = "t.tg_user_id IS NOT NULL AND t.status IN ('pending', 'gifts', 'no_gifts')";
+function targetFilter(status, where, params) {
+  if (status === 'valid') where.push(VALID_SQL);
+  else if (TARGET_STATUSES.includes(status)) { where.push('t.status = ?'); params.push(status); }
+}
+/** Insert usernames into an account's list; returns how many were new. */
+function addTargets(accountId, usernames, source) {
+  const ins = db.prepare('INSERT OR IGNORE INTO targets (account_id, username, source, created_at) VALUES (?, ?, ?, ?)');
+  const now = Date.now();
+  let added = 0;
+  db.transaction(() => { for (const u of usernames) added += ins.run(accountId, u, source, now).changes; })();
+  return added;
+}
 
 app.get('/api/accounts/:id/targets', requireAuth, requirePerm('dashboard.view'), (req, res) => {
   const acc = loadAccount(req);
   const counts = Object.fromEntries(TARGET_STATUSES.map((s) => [s, 0]));
   for (const r of db.prepare('SELECT status, COUNT(*) AS n FROM targets WHERE account_id = ? GROUP BY status').all(acc.id)) counts[r.status] = r.n;
   counts.all = Object.values(counts).reduce((a, b) => a + b, 0);
+  counts.valid = db.prepare(`SELECT COUNT(*) AS n FROM targets t WHERE t.account_id = ? AND ${VALID_SQL}`).get(acc.id).n;
   const where = ['t.account_id = ?']; const params = [acc.id];
-  if (TARGET_STATUSES.includes(req.query.status)) { where.push('t.status = ?'); params.push(req.query.status); }
+  targetFilter(req.query.status, where, params);
   if (req.query.q) { where.push('(t.username LIKE ? OR t.name LIKE ?)'); params.push(`%${req.query.q}%`, `%${req.query.q}%`); }
   const limit = Math.min(500, Number(req.query.limit) || 50);
   const offset = Math.max(0, Number(req.query.offset) || 0);
@@ -443,25 +459,47 @@ app.get('/api/accounts/:id/targets', requireAuth, requirePerm('dashboard.view'),
   const found = db.prepare('SELECT COALESCE(SUM(upgraded), 0) AS u, COALESCE(SUM(eligible), 0) AS e FROM targets WHERE account_id = ?').get(acc.id);
   const offersSent = db.prepare(`SELECT COUNT(*) AS n FROM offers WHERE account_id = ? AND dry_run = 0 AND status != 'failed'
     AND owner_tg_id IN (SELECT tg_user_id FROM targets WHERE account_id = ? AND tg_user_id IS NOT NULL)`).get(acc.id, acc.id).n;
-  res.json({ counts, total, targets: rows, upgradedFound: found.u, eligibleFound: found.e, offersSent });
+  const verified = db.prepare("SELECT COUNT(*) AS n FROM targets WHERE account_id = ? AND status = 'pending' AND tg_user_id IS NOT NULL").get(acc.id).n;
+  res.json({ counts, total, targets: rows, upgradedFound: found.u, eligibleFound: found.e, offersSent, verified, check: checker.state(acc.id) });
 });
+
+// Download the usernames of one tab (or all) as a .txt file, one per line.
+app.get('/api/accounts/:id/targets/export', requireAuth, requirePerm('dashboard.view'), (req, res) => {
+  const acc = loadAccount(req);
+  const status = String(req.query.status || 'all');
+  const where = ['t.account_id = ?']; const params = [acc.id];
+  targetFilter(status, where, params);
+  const rows = db.prepare(`SELECT t.username FROM targets t WHERE ${where.join(' AND ')} ORDER BY t.id`).all(...params);
+  const safe = String(acc.label).replace(/[^a-z0-9_-]+/gi, '-').slice(0, 40) || 'account';
+  res.set({ 'Content-Type': 'text/plain; charset=utf-8', 'Content-Disposition': `attachment; filename="usernames-${safe}-${status}.txt"` });
+  res.send(rows.map((r) => r.username).join('\n') + (rows.length ? '\n' : ''));
+});
+
+// Check on Telegram: look up each unchecked username, delete the ones that do not exist.
+app.post('/api/accounts/:id/targets/check', requireAuth, requirePerm('targets.manage'), h(async (req, res) => {
+  const acc = loadAccount(req, { control: true });
+  const action = String(req.body.action || '');
+  if (action === 'start') {
+    if (acc.auth_state !== 'authorized') throw fail(400, 'Connect this Telegram account first');
+    return res.json(checker.start(acc.id, req.user.username));
+  }
+  if (action === 'stop') return res.json(checker.stop(acc.id));
+  throw fail(400, 'action must be start or stop');
+}));
 
 app.post('/api/accounts/:id/targets/import', requireAuth, requirePerm('targets.manage'), h(async (req, res) => {
   const acc = loadAccount(req, { control: true });
   const { valid, invalid, duplicates } = parseUsernames(req.body.text);
   if (!valid.length) throw fail(400, invalid.length ? `No valid usernames found (${invalid.length} invalid, e.g. "${invalid[0]}")` : 'No usernames found. Put one per line, or separate them with commas.');
-  const ins = db.prepare('INSERT OR IGNORE INTO targets (account_id, username, created_at) VALUES (?, ?, ?)');
-  const now = Date.now();
-  let added = 0;
-  db.transaction(() => { for (const u of valid) added += ins.run(acc.id, u, now).changes; })();
+  const added = addTargets(acc.id, valid, 'import');
   const total = db.prepare('SELECT COUNT(*) AS n FROM targets WHERE account_id = ?').get(acc.id).n;
   log(acc.id, 'info', `${req.user.username} imported ${added} new username(s); ${valid.length - added} were already in the list, ${invalid.length} invalid`);
   res.json({ found: valid.length, added, already: valid.length - added, duplicates, invalid: invalid.length, invalidSamples: invalid.slice(0, 10), total });
 }));
 
 /**
- * Read the member list of a public group and return the members' usernames.
- * Nothing is saved: the dashboard puts them in the import box for review.
+ * Read the member list of a public group and save the members' usernames
+ * to the account's target list (source = the group).
  * Only public supergroups that show their member list work; Telegram itself
  * caps how many members a non-admin can page through.
  */
@@ -513,8 +551,10 @@ app.post('/api/accounts/:id/targets/from-group', requireAuth, requirePerm('targe
     return { title: chat.title, memberCount: full.member_count, scanned, bots, noUsername, usernames };
   }, { waitMs: 60e3 });
 
-  log(acc.id, 'info', `${req.user.username} read ${result.scanned} member(s) of ${result.title} (@${name}): ${result.usernames.length} username(s) found`);
-  res.json(result);
+  // Save straight into the list, tagged with the group they came from.
+  const added = addTargets(acc.id, result.usernames, `@${name}`);
+  log(acc.id, 'info', `${req.user.username} read ${result.scanned} member(s) of ${result.title} (@${name}): ${result.usernames.length} username(s) found, ${added} new saved to the list`);
+  res.json({ ...result, added, already: result.usernames.length - added });
 }));
 
 app.post('/api/accounts/:id/targets/requeue', requireAuth, requirePerm('targets.manage'), h(async (req, res) => {
@@ -532,12 +572,11 @@ app.delete('/api/accounts/:id/targets', requireAuth, requirePerm('targets.manage
   const acc = loadAccount(req, { control: true });
   const which = String(req.body.status || 'all');
   // "invalid" = usernames Telegram reported as missing, or as not a person.
-  if (which !== 'all' && which !== 'invalid' && !TARGET_STATUSES.includes(which)) throw fail(400, 'Unknown status');
-  const r = which === 'all'
-    ? db.prepare('DELETE FROM targets WHERE account_id = ?').run(acc.id)
-    : which === 'invalid'
-      ? db.prepare("DELETE FROM targets WHERE account_id = ? AND status IN ('not_found', 'not_user')").run(acc.id)
-      : db.prepare('DELETE FROM targets WHERE account_id = ? AND status = ?').run(acc.id, which);
+  if (!['all', 'invalid', 'valid', ...TARGET_STATUSES].includes(which)) throw fail(400, 'Unknown status');
+  const where = ['t.account_id = ?']; const params = [acc.id];
+  if (which === 'invalid') where.push("t.status IN ('not_found', 'not_user')");
+  else targetFilter(which, where, params);
+  const r = db.prepare(`DELETE FROM targets AS t WHERE ${where.join(' AND ')}`).run(...params);
   log(acc.id, 'info', `${req.user.username} removed ${r.changes} username(s)${which === 'all' ? '' : which === 'invalid' ? ' that were not found or not a person' : ` with status ${which}`}`);
   res.json({ removed: r.changes });
 }));
@@ -669,6 +708,7 @@ const server = app.listen(PORT, HOST, () => {
 
 async function shutdown() {
   log(null, 'info', 'Shutting down');
+  checker.stopAll();
   server.close();
   await manager.shutdown();
   process.exit(0);

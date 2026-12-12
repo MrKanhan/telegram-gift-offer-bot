@@ -597,6 +597,7 @@ function parseUsernames(text) {
 }
 
 const TARGET_STATUS = {
+  valid: ['good', '✓', 'Valid'], // tab only: confirmed on Telegram to be a real person
   pending: ['neutral', '○', 'Not checked'],
   gifts: ['good', '✓', 'Has gifts'],
   no_gifts: ['neutral', '–', 'No gifts'],
@@ -624,7 +625,8 @@ async function renderTargets(view, isRefresh) {
   const r = await api(`/api/accounts/${a.id}/targets?status=${T.status}&q=${encodeURIComponent(T.q)}&limit=${T.limit}&offset=${T.offset}`);
   if (r.total && T.offset >= r.total) { T.offset = Math.max(0, (Math.ceil(r.total / T.limit) - 1) * T.limit); return renderTargets(view, isRefresh); }
   const c = r.counts;
-  S.targetsCounts = c; // read by "Remove invalid", which outlives the 10 s refreshes
+  S.targetsCounts = c; // read by toolbar buttons, which outlive the 10 s refreshes
+  S.targetsCheck = r.check;
   const manage = a.access.control && has('targets.manage');
   const checked = c.all - c.pending;
   const e = a.engine;
@@ -634,6 +636,13 @@ async function renderTargets(view, isRefresh) {
   if (e.running && e.status === 'gifts_hidden') banners.push(banner('danger', 'warn', esc(e.detail)));
   else if (!e.running && c.pending) banners.push(banner('', 'info', `The engine is stopped. Start it on the <a href="#overview">Overview</a> to check usernames${a.settings.dryRun ? ' (dry run: targets are logged, no offers sent)' : ''}.`));
   if (e.running && e.status === 'flood_wait') banners.push(banner('warn', 'clock', `Telegram limits how many usernames an account can look up. Checks continue automatically: ${esc(e.detail)}`));
+  const ck = r.check;
+  if (ck && ck.status !== 'idle') {
+    const deleted = ck.notFound + ck.notUser;
+    const stats = `${int(ck.checked)} of ${int(ck.total)} checked · <b>${int(ck.exist)}</b> exist · <b>${int(deleted)}</b> deleted (${int(ck.notFound)} not found, ${int(ck.notUser)} not a person)${ck.errors ? ` · ${int(ck.errors)} errors` : ''}${ck.cleared ? ` · ${int(ck.cleared)} known-invalid removed at start` : ''}`;
+    if (ck.running) banners.push(banner(ck.status === 'flood_wait' ? 'warn' : '', ck.status === 'flood_wait' ? 'clock' : 'refresh', `<b>Checking usernames on Telegram</b>: ${stats}<br><span class="small">${esc(ck.detail)}</span> ${manage ? `<button class="btn small" data-check-stop ${ck.stopping ? 'disabled' : ''}>Stop</button>` : ''}`));
+    else banners.push(banner(ck.status === 'error' ? 'danger' : '', ck.status === 'error' ? 'warn' : 'check', `<b>Telegram check ${ck.status === 'done' ? 'finished' : ck.status === 'stopped' ? 'stopped' : 'failed'}</b>: ${stats}${ck.status === 'error' ? `<br>${esc(ck.detail)}` : ''}`));
+  }
 
   const perCheck = Math.max(1, Number(a.settings.scanDelaySec) || 8) * 1.1;
   const head = `
@@ -649,13 +658,13 @@ async function renderTargets(view, isRefresh) {
     ].map(([ic, bg, l, v, s]) => `<div class="tile"><div class="t-ico ${bg}">${icon(ic)}</div>
       <div class="grow"><div class="label">${esc(l)}</div><div class="value">${v}</div><div class="sub">${esc(s)}</div></div></div>`).join('')}</div>`;
 
-  const tabs = ['all', 'pending', 'gifts', 'no_gifts', 'not_found', 'not_user', 'error'].map((s) => `<button class="tab ${s === T.status ? 'active' : ''}" data-tstatus="${s}" role="tab">${s === 'all' ? 'All' : TARGET_STATUS[s][2]}${c[s] ? `<span class="count">${int(c[s])}</span>` : ''}</button>`).join('');
+  const tabs = ['all', 'valid', 'pending', 'gifts', 'no_gifts', 'not_found', 'not_user', 'error'].map((s) => `<button class="tab ${s === T.status ? 'active' : ''}" data-tstatus="${s}" role="tab">${s === 'all' ? 'All' : TARGET_STATUS[s][2]}${c[s] ? `<span class="count">${int(c[s])}</span>` : ''}</button>`).join('');
 
   const rows = r.targets.map((t) => `<div class="li">
       ${avatar(t.name || t.username, t.username)}
       <div class="li-main">
         <div class="li-title"><span class="tt">${esc(t.name || `@${t.username}`)}</span></div>
-        <div class="li-sub"><a href="https://t.me/${encodeURIComponent(t.username)}" target="_blank" rel="noopener">@${esc(t.username)}</a>${t.status === 'gifts' ? ` · ${int(t.upgraded)} upgraded · ${int(t.eligible)} match` : ''}</div>
+        <div class="li-sub"><a href="https://t.me/${encodeURIComponent(t.username)}" target="_blank" rel="noopener">@${esc(t.username)}</a>${t.status === 'pending' && t.tg_user_id ? ' · <span class="pos">✓ exists on Telegram</span>' : ''}${t.status === 'gifts' ? ` · ${int(t.upgraded)} upgraded · ${int(t.eligible)} match` : ''}${t.source && t.source !== 'import' ? ` · from ${esc(t.source)}` : ''}</div>
         ${t.error ? `<div class="li-sub small ${t.status === 'error' ? 'neg' : ''}">${esc(t.error)}</div>` : ''}
       </div>
       <div class="li-cols">
@@ -686,7 +695,7 @@ async function renderTargets(view, isRefresh) {
         <button class="btn primary" id="tg-import" disabled>Import</button>
       </div>
       <div class="section-title" style="margin-top:16px">Get usernames from a public group</div>
-      <p class="hint" style="margin:0 0 10px">Reads the member list of a public group and adds the members' usernames to the box above, so you can review them before you import. Bots, deleted accounts and members without a username are left out. Channels, private groups and groups that hide their members cannot be read, and Telegram caps how many members it shows.</p>
+      <p class="hint" style="margin:0 0 10px">Reads the member list of a public group and saves the members' usernames to the list below, marked with the group they came from. Bots, deleted accounts and members without a username are left out. Channels, private groups and groups that hide their members cannot be read, and Telegram caps how many members it shows.</p>
       <div class="row">
         <div class="search grow">${icon('user', 'sm')}<input id="tg-group" placeholder="t.me/groupname or @groupname" aria-label="Public group link or username"></div>
         <select id="tg-group-max" aria-label="Members to read">${[[1000, 'Up to 1,000 members'], [2000, 'Up to 2,000 members'], [5000, 'Up to 5,000 members'], [10000, 'Up to 10,000 members']].map(([v, l]) => `<option value="${v}" ${v === 2000 ? 'selected' : ''}>${l}</option>`).join('')}</select>
@@ -701,7 +710,9 @@ async function renderTargets(view, isRefresh) {
           <div class="search">${icon('search', 'sm')}<input id="tg-q" placeholder="Search username or name" value="${esc(T.q)}" aria-label="Search usernames"></div>
           ${manage ? `<button class="btn small" data-requeue="no_gifts">${icon('refresh', 'sm')} Check "No gifts" again</button>
             <button class="btn small" data-requeue="error">${icon('refresh', 'sm')} Retry errors</button>
+            <button class="btn small primary" id="tg-check" title="Look up every unchecked username on Telegram and delete the ones that do not exist or are not a person">${icon('search', 'sm')} Check on Telegram</button>
             <button class="btn small" id="tg-remove-invalid" title="Delete usernames Telegram reported as not found, or as a bot, channel or group">Remove invalid</button>
+            <a class="btn small" id="tg-export" href="#" download>Export .txt</a>
             <button class="btn danger small" id="tg-remove">Remove this tab's usernames</button>` : ''}
         </div>
       </div>
@@ -749,13 +760,10 @@ async function renderTargets(view, isRefresh) {
     btn.disabled = true; btn.textContent = 'Reading members…';
     try {
       const res = await api(`/api/accounts/${a.id}/targets/from-group`, { method: 'POST', body: { group, limit: Number($('#tg-group-max').value) } });
-      if (res.usernames.length) {
-        const text = [importText.trim(), res.usernames.join('\n')].filter(Boolean).join('\n');
-        setBox(text, `${int(parseUsernames(text).count)} usernames loaded`);
-      }
       const skipped = [res.bots && `${int(res.bots)} bots or deleted`, res.noUsername && `${int(res.noUsername)} without a username`].filter(Boolean).join(', ');
-      toast(`${res.title}: read ${int(res.scanned)} of ${int(res.memberCount)} members, ${int(res.usernames.length)} usernames added to the box${skipped ? ` (${skipped} skipped)` : ''}. Click Import to save them.`);
+      toast(`${res.title}: read ${int(res.scanned)} of ${int(res.memberCount)} members. Saved ${int(res.added)} new username${res.added === 1 ? '' : 's'}${res.already ? `, ${int(res.already)} already in the list` : ''}${skipped ? ` (${skipped} skipped)` : ''}.`);
       $('#tg-group').value = '';
+      renderTargets(view, true);
     } finally {
       if ($('#tg-group-go')) { btn.disabled = false; btn.innerHTML = `${icon('search', 'sm')} Get members`; }
     }
@@ -777,6 +785,13 @@ async function renderTargets(view, isRefresh) {
     toast(`${int(res.requeued)} username(s) will be checked again`);
     renderTargets(view, true);
   })));
+  $('#tg-check')?.addEventListener('click', run(async () => {
+    if (S.targetsCheck?.running) { toast('A Telegram check is already running'); return; }
+    if (!await confirmDlg('Check usernames on Telegram', 'Look up every unchecked username on Telegram. Usernames that do not exist, and bots, channels, groups and deleted accounts, are deleted from the list. Telegram limits lookups, so a long list takes a while; it continues on its own until done or stopped.', 'Start check')) return;
+    await api(`/api/accounts/${a.id}/targets/check`, { method: 'POST', body: { action: 'start' } });
+    toast('Telegram check started');
+    renderTargets(view, true);
+  }));
   $('#tg-remove-invalid')?.addEventListener('click', run(async () => {
     const n = (S.targetsCounts?.not_found || 0) + (S.targetsCounts?.not_user || 0);
     if (!n) { toast('No invalid usernames yet. The engine marks them as it checks each username.'); return; }
@@ -799,7 +814,14 @@ function bindTargets(view) {
   const T = S.targets;
   $('#tg-acc')?.addEventListener('change', (ev) => { T.accountId = Number(ev.target.value); T.offset = 0; renderTargets(view); });
   $$('[data-tstatus]', view).forEach((b) => b.addEventListener('click', () => { T.status = b.dataset.tstatus; T.offset = 0; renderTargets(view, true); }));
+  const exp = $('#tg-export'); // follows the current tab; bindTargets runs after every refresh
+  if (exp) exp.href = `/api/accounts/${T.accountId}/targets/export?status=${encodeURIComponent(T.status)}`;
   bindPager($('#targets-body'), T, () => renderTargets(view, true));
+  $('[data-check-stop]', view)?.addEventListener('click', run(async () => {
+    await api(`/api/accounts/${T.accountId}/targets/check`, { method: 'POST', body: { action: 'stop' } });
+    toast('Stopping the Telegram check');
+    renderTargets(view, true);
+  }));
 }
 
 // ----------------------------------------------------------------- resale

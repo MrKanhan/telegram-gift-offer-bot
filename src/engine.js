@@ -584,12 +584,20 @@ class Engine {
       .run({ uid: null, name: null, upg: null, elig: null, error: null, ...f, id: t.id, now: Date.now() });
 
     let chat;
-    try {
-      chat = await s.invoke({ _: 'searchPublicChat', username: t.username });
-    } catch (e) {
-      if (floodSeconds(e)) return false; // stays pending; the session waits out the limit
-      done({ status: /NOT_OCCUPIED|INVALID|not found/i.test(e.message) ? 'not_found' : 'error', error: e.message });
-      return true;
+    // "Check on Telegram" already resolved this username: use the saved user id
+    // and skip the lookup, which Telegram limits tightly.
+    if (t.tg_user_id) {
+      const known = await s.invoke({ _: 'getUser', user_id: t.tg_user_id }).catch(() => null);
+      if (known) chat = { title: t.name || [known.first_name, known.last_name].filter(Boolean).join(' '), type: { _: 'chatTypePrivate', user_id: t.tg_user_id } };
+    }
+    if (!chat) {
+      try {
+        chat = await s.invoke({ _: 'searchPublicChat', username: t.username });
+      } catch (e) {
+        if (floodSeconds(e)) return false; // stays pending; the session waits out the limit
+        done({ status: /NOT_OCCUPIED|INVALID|not found/i.test(e.message) ? 'not_found' : 'error', error: e.message });
+        return true;
+      }
     }
     if (chat.type?._ !== 'chatTypePrivate') { done({ status: 'not_user', name: chat.title, error: 'A channel or group, not a person' }); return true; }
     const userId = chat.type.user_id;
