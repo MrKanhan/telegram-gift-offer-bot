@@ -498,62 +498,110 @@ app.post('/api/accounts/:id/targets/import', requireAuth, requirePerm('targets.m
 }));
 
 /**
- * Read the member list of a public group and save the members' usernames
- * to the account's target list (source = the group).
- * Only public supergroups that show their member list work; Telegram itself
- * caps how many members a non-admin can page through.
+ * Collect usernames from a public group and save them to the account's target
+ * list (source = the group). Two ways to find people:
+ *   members:  the group's member list (only if the group shows it; Telegram
+ *             caps how many members a non-admin can page through)
+ *   messages: the people who wrote the group's recent messages (works when the
+ *             member list is hidden). A channel is read through its linked
+ *             discussion group, where comments are posted.
+ * mode "auto" uses the member list when visible, otherwise the messages.
  */
-const GROUP_PAGE = 200;
+const MEMBER_PAGE = 200;
+const HISTORY_PAGE = 100;
+const pace = () => sleep(800 + Math.round(Math.random() * 700)); // gentle paging, avoids flood limits
+
+async function groupMemberIds(session, sgId, max) {
+  const ids = [];
+  for (let offset = 0; offset < max; offset += MEMBER_PAGE) {
+    const page = await session.invoke({
+      _: 'getSupergroupMembers', supergroup_id: sgId, filter: { _: 'supergroupMembersFilterRecent' },
+      offset, limit: Math.min(MEMBER_PAGE, max - offset),
+    });
+    const members = page.members || [];
+    for (const m of members) if (m.member_id?._ === 'messageSenderUser') ids.push(m.member_id.user_id);
+    if (members.length < MEMBER_PAGE) break;
+    await pace();
+  }
+  return { ids, read: ids.length };
+}
+
+/** Senders of the newest `max` messages, newest first. */
+async function groupChatterIds(session, chatId, max) {
+  const ids = [];
+  let from = 0; let read = 0; let empty = 0;
+  while (read < max && empty < 2) {
+    const page = await session.invoke({
+      _: 'getChatHistory', chat_id: chatId, from_message_id: from, offset: 0,
+      limit: Math.min(HISTORY_PAGE, max - read), only_local: false,
+    });
+    const msgs = (page.messages || []).filter((m) => m.id !== from);
+    if (!msgs.length) { empty++; continue; } // TDLib can return an empty first page; one retry, then stop
+    empty = 0;
+    for (const m of msgs) if (m.sender_id?._ === 'messageSenderUser') ids.push(m.sender_id.user_id);
+    read += msgs.length;
+    from = msgs[msgs.length - 1].id;
+    await pace();
+  }
+  return { ids, read };
+}
+
 app.post('/api/accounts/:id/targets/from-group', requireAuth, requirePerm('targets.manage'), h(async (req, res) => {
   const acc = loadAccount(req, { control: true });
   const raw = String(req.body.group || '').trim();
   if (/(?:t|telegram)\.me\/(?:joinchat\/|\+)/i.test(raw) || raw.startsWith('+')) throw fail(400, 'That is a private invite link. Only public groups (t.me/name or @name) can be read.');
   const name = raw.replace(/^(?:https?:\/\/)?(?:www\.)?(?:t|telegram)\.me\//i, '').replace(/^@+/, '').replace(/[/?#].*$/, '');
   if (!/^[a-z][a-z0-9_]{3,31}$/i.test(name)) throw fail(400, 'Enter a public group link (t.me/groupname) or @groupname');
-  const max = Math.min(10000, Math.max(GROUP_PAGE, Math.round(Number(req.body.limit) || 2000)));
+  const mode = ['auto', 'members', 'messages'].includes(req.body.mode) ? req.body.mode : 'auto';
+  const max = Math.min(10000, Math.max(100, Math.round(Number(req.body.limit) || 2000)));
 
   const result = await manager.withSession(acc.id, async (session) => {
     if (session.flooded) throw fail(429, `Telegram rate limit: try again after ${new Date(session.floodUntil).toLocaleTimeString()}`);
-    const chat = await session.invoke({ _: 'searchPublicChat', username: name }).catch((e) => {
+    let chat = await session.invoke({ _: 'searchPublicChat', username: name }).catch((e) => {
       if (/USERNAME_NOT_OCCUPIED|USERNAME_INVALID|not found/i.test(e.message || '')) throw fail(404, `@${name} was not found`);
       throw e;
     });
     if (chat.type?._ !== 'chatTypeSupergroup') throw fail(400, `@${name} is not a group (it is a ${chat.type?._ === 'chatTypePrivate' ? 'user or bot' : 'chat Telegram does not share members of'})`);
-    if (chat.type.is_channel) throw fail(400, `@${name} is a channel. Telegram shows channel subscribers only to its admins; use a group instead.`);
-    const sgId = chat.type.supergroup_id;
-    const full = await session.invoke({ _: 'getSupergroupFullInfo', supergroup_id: sgId });
-    if (!full.can_get_members || full.has_hidden_members) throw fail(400, `${chat.title} hides its member list, so it cannot be read`);
+    let full = await session.invoke({ _: 'getSupergroupFullInfo', supergroup_id: chat.type.supergroup_id });
+    let via = '';
+    if (chat.type.is_channel) {
+      // Subscribers are visible only to admins; the comments live in the linked discussion group.
+      if (!full.linked_chat_id) throw fail(400, `@${name} is a channel without a discussion group. Telegram shows channel subscribers only to its admins.`);
+      if (mode === 'members') throw fail(400, `@${name} is a channel. Choose "People who chat" to read the comments in its discussion group.`);
+      const channelTitle = chat.title;
+      chat = await session.invoke({ _: 'getChat', chat_id: full.linked_chat_id });
+      full = await session.invoke({ _: 'getSupergroupFullInfo', supergroup_id: chat.type.supergroup_id });
+      via = ` (discussion group of ${channelTitle})`;
+    }
+    const membersVisible = full.can_get_members && !full.has_hidden_members;
+    if (mode === 'members' && !membersVisible) throw fail(400, `${chat.title} hides its member list. Choose "People who chat" to collect the people who write in it.`);
+    const used = mode === 'messages' || (mode === 'auto' && !membersVisible) ? 'messages' : 'members';
+
+    const { ids, read } = used === 'members'
+      ? await groupMemberIds(session, chat.type.supergroup_id, max)
+      : await groupChatterIds(session, chat.id, max);
+    if (used === 'messages' && !read) throw fail(400, `Telegram returned no messages for ${chat.title}. The group may only show its messages to members.`);
 
     const myId = session.me?.id;
     const seen = new Set();
     const usernames = [];
-    let scanned = 0; let bots = 0; let noUsername = 0;
-    for (let offset = 0; offset < max; offset += GROUP_PAGE) {
-      const page = await session.invoke({
-        _: 'getSupergroupMembers', supergroup_id: sgId, filter: { _: 'supergroupMembersFilterRecent' },
-        offset, limit: Math.min(GROUP_PAGE, max - offset),
-      });
-      const members = page.members || [];
-      for (const m of members) {
-        const uid = m.member_id?._ === 'messageSenderUser' ? m.member_id.user_id : null;
-        if (!uid || uid === myId || seen.has(uid)) continue;
-        seen.add(uid);
-        scanned++;
-        const u = await session.invoke({ _: 'getUser', user_id: uid }).catch(() => null);
-        if (!u || u.type?._ !== 'userTypeRegular') { bots++; continue; }
-        const un = u.usernames?.active_usernames?.[0];
-        if (!un) { noUsername++; continue; }
-        usernames.push(un.toLowerCase());
-      }
-      if (members.length < GROUP_PAGE) break;
-      await sleep(800 + Math.round(Math.random() * 700)); // gentle paging, avoids flood limits
+    let bots = 0; let noUsername = 0;
+    for (const uid of ids) {
+      if (uid === myId || seen.has(uid)) continue;
+      seen.add(uid);
+      const u = await session.invoke({ _: 'getUser', user_id: uid }).catch(() => null);
+      if (!u || u.type?._ !== 'userTypeRegular') { bots++; continue; }
+      const un = u.usernames?.active_usernames?.[0];
+      if (!un) { noUsername++; continue; }
+      usernames.push(un.toLowerCase());
     }
-    return { title: chat.title, memberCount: full.member_count, scanned, bots, noUsername, usernames };
+    return { title: chat.title + via, mode: used, memberCount: full.member_count, read, people: seen.size, bots, noUsername, usernames };
   }, { waitMs: 60e3 });
 
   // Save straight into the list, tagged with the group they came from.
   const added = addTargets(acc.id, result.usernames, `@${name}`);
-  log(acc.id, 'info', `${req.user.username} read ${result.scanned} member(s) of ${result.title} (@${name}): ${result.usernames.length} username(s) found, ${added} new saved to the list`);
+  const what = result.mode === 'members' ? `${result.read} member(s)` : `${result.read} message(s) from ${result.people} people`;
+  log(acc.id, 'info', `${req.user.username} read ${what} in ${result.title} (@${name}): ${result.usernames.length} username(s) found, ${added} new saved to the list`);
   res.json({ ...result, added, already: result.usernames.length - added });
 }));
 

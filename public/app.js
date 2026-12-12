@@ -695,11 +695,12 @@ async function renderTargets(view, isRefresh) {
         <button class="btn primary" id="tg-import" disabled>Import</button>
       </div>
       <div class="section-title" style="margin-top:16px">Get usernames from a public group</div>
-      <p class="hint" style="margin:0 0 10px">Reads the member list of a public group and saves the members' usernames to the list below, marked with the group they came from. Bots, deleted accounts and members without a username are left out. Channels, private groups and groups that hide their members cannot be read, and Telegram caps how many members it shows.</p>
+      <p class="hint" style="margin:0 0 10px">Saves usernames from a public group to the list below, marked with the group they came from. <b>Member list</b> reads the group's members (only if the group shows them). <b>People who chat</b> reads the group's recent messages and takes the usernames of the people who wrote them, which works when members are hidden. <b>Auto</b> uses the member list when it is visible, otherwise the messages. For a channel, the comments in its discussion group are read. Bots, deleted accounts and people without a username are left out.</p>
       <div class="row">
         <div class="search grow">${icon('user', 'sm')}<input id="tg-group" placeholder="t.me/groupname or @groupname" aria-label="Public group link or username"></div>
-        <select id="tg-group-max" aria-label="Members to read">${[[1000, 'Up to 1,000 members'], [2000, 'Up to 2,000 members'], [5000, 'Up to 5,000 members'], [10000, 'Up to 10,000 members']].map(([v, l]) => `<option value="${v}" ${v === 2000 ? 'selected' : ''}>${l}</option>`).join('')}</select>
-        <button class="btn" id="tg-group-go">${icon('search', 'sm')} Get members</button>
+        <select id="tg-group-mode" aria-label="How to find people">${[['auto', 'Auto'], ['members', 'Member list'], ['messages', 'People who chat']].map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select>
+        <select id="tg-group-max" aria-label="How many members or messages to read">${[[1000, 'Read up to 1,000'], [2000, 'Read up to 2,000'], [5000, 'Read up to 5,000'], [10000, 'Read up to 10,000']].map(([v, l]) => `<option value="${v}" ${v === 2000 ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <button class="btn" id="tg-group-go">${icon('search', 'sm')} Get usernames</button>
       </div>
       <p class="hint" style="margin:10px 0 0">If every username comes back with <b>No gifts</b>, Telegram may still be hiding gifts from this login: new logins get a hold of about 7 days. Set a <b>Canary username</b> in the account settings so checks pause on their own, then use <b>Check "No gifts" again</b>.</p>
     </div>` : ''}
@@ -757,15 +758,16 @@ async function renderTargets(view, isRefresh) {
     const group = $('#tg-group').value.trim();
     if (!group) { toast('Enter a public group link or @username', true); return; }
     const btn = $('#tg-group-go');
-    btn.disabled = true; btn.textContent = 'Reading members…';
+    btn.disabled = true; btn.textContent = 'Reading the group… (can take a minute)';
     try {
-      const res = await api(`/api/accounts/${a.id}/targets/from-group`, { method: 'POST', body: { group, limit: Number($('#tg-group-max').value) } });
+      const res = await api(`/api/accounts/${a.id}/targets/from-group`, { method: 'POST', body: { group, mode: $('#tg-group-mode').value, limit: Number($('#tg-group-max').value) } });
       const skipped = [res.bots && `${int(res.bots)} bots or deleted`, res.noUsername && `${int(res.noUsername)} without a username`].filter(Boolean).join(', ');
-      toast(`${res.title}: read ${int(res.scanned)} of ${int(res.memberCount)} members. Saved ${int(res.added)} new username${res.added === 1 ? '' : 's'}${res.already ? `, ${int(res.already)} already in the list` : ''}${skipped ? ` (${skipped} skipped)` : ''}.`);
+      const what = res.mode === 'members' ? `read ${int(res.read)} of ${int(res.memberCount)} members` : `read ${int(res.read)} messages from ${int(res.people)} people`;
+      toast(`${res.title}: ${what}. Saved ${int(res.added)} new username${res.added === 1 ? '' : 's'}${res.already ? `, ${int(res.already)} already in the list` : ''}${skipped ? ` (${skipped} skipped)` : ''}.`);
       $('#tg-group').value = '';
       renderTargets(view, true);
     } finally {
-      if ($('#tg-group-go')) { btn.disabled = false; btn.innerHTML = `${icon('search', 'sm')} Get members`; }
+      if ($('#tg-group-go')) { btn.disabled = false; btn.innerHTML = `${icon('search', 'sm')} Get usernames`; }
     }
   }));
   $('#tg-group')?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') $('#tg-group-go').click(); });
