@@ -632,7 +632,7 @@ async function renderTargets(view, isRefresh) {
   const e = a.engine;
 
   const banners = [];
-  if (a.settings.discovery !== 'targets') banners.push(banner('warn', 'warn', `<b>${esc(a.label)}</b> looks for gifts in the random catalog, not in these usernames. Set <b>Find targets by</b> to <i>Username targets</i> in its <a href="#accounts">settings</a>.`));
+  if (a.settings.discovery !== 'targets') banners.push(banner('warn', 'warn', `<b>${esc(a.label)}</b> looks for gifts in the random catalog, not in these usernames.${a.settings.saveCatalogOwners ? ' The gift owners it sees are saved here, marked "from catalog".' : ''} To check these usernames' profiles, set <b>Find targets by</b> to <i>Username targets</i> in its <a href="#accounts">settings</a>.`));
   if (e.running && e.status === 'gifts_hidden') banners.push(banner('danger', 'warn', esc(e.detail)));
   else if (!e.running && c.pending) banners.push(banner('', 'info', `The engine is stopped. Start it on the <a href="#overview">Overview</a> to check usernames${a.settings.dryRun ? ' (dry run: targets are logged, no offers sent)' : ''}.`));
   if (e.running && e.status === 'flood_wait') banners.push(banner('warn', 'clock', `Telegram limits how many usernames an account can look up. Checks continue automatically: ${esc(e.detail)}`));
@@ -1038,6 +1038,7 @@ async function renderAccounts(view) {
     body.dryRun = f.elements.dryRun.checked;
     body.skipPaidMessageUsers = f.elements.skipPaidMessageUsers.checked;
     body.autoRelist = f.elements.autoRelist.checked;
+    body.saveCatalogOwners = f.elements.saveCatalogOwners.checked;
     if (a.settings.dryRun && !body.dryRun
       && !await confirmDlg('Turn off dry run?', `The engine for "${a.label}" will send REAL offers of ${body.priceStars} Stars to gift owners.`, 'Go live', true)) return;
     if (!a.settings.autoRelist && body.autoRelist
@@ -1108,6 +1109,8 @@ function accountCard(a) {
         <input type="checkbox" class="switch" id="sp-${a.id}" name="skipPaidMessageUsers" ${s.skipPaidMessageUsers ? 'checked' : ''} ${dis}></div>
       <div class="set-row"><label for="ar-${a.id}"><b>Auto-sell bought gifts</b><span class="desc">List gifts bought through accepted offers ${esc(s.relistDiscountPct)}% below the cheapest Stars listing, when Telegram allows resale</span></label>
         <input type="checkbox" class="switch" id="ar-${a.id}" name="autoRelist" ${s.autoRelist ? 'checked' : ''} ${dis}></div>
+      <div class="set-row"><label for="sc-${a.id}">Save catalog gift owners<span class="desc">In random catalog mode, save the username of each gift owner Telegram shows to Username targets (marked "from catalog")</span></label>
+        <input type="checkbox" class="switch" id="sc-${a.id}" name="saveCatalogOwners" ${s.saveCatalogOwners ? 'checked' : ''} ${dis}></div>
       <div class="set-grid">${SETTING_FIELDS.map(([k, label, desc, type, extra]) => `<div class="set-row">
         <label for="${k}-${a.id}">${esc(label)}<span class="desc">${esc(desc)}</span></label>
         ${type === 'duration'

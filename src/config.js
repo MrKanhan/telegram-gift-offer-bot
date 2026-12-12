@@ -39,6 +39,7 @@ const DEFAULT_SETTINGS = {
   skipPaidMessageUsers: true,
   discovery: 'targets',      // targets: check imported usernames' profiles · catalog: random gifts by name
   canaryUsername: '',        // optional: a profile known to show gifts; checks pause while it shows none
+  saveCatalogOwners: true,   // catalog mode: save the usernames of gift owners it sees to Username targets
   autoRelist: false,         // list gifts bought through accepted offers for sale
   relistDiscountPct: 10,     // list price = cheapest Stars listing of the same gift − this %
   autoRelistSince: 0,        // set by the server when autoRelist is turned on (older buys are left alone)
@@ -96,6 +97,7 @@ function normalizeSettings(input = {}, base = DEFAULT_SETTINGS) {
     s.canaryUsername = USERNAME_RE.test(c) ? c : '';
   }
   if ('autoRelist' in i) s.autoRelist = Boolean(i.autoRelist);
+  if ('saveCatalogOwners' in i) s.saveCatalogOwners = Boolean(i.saveCatalogOwners);
   if ('relistDiscountPct' in i) s.relistDiscountPct = num(i.relistDiscountPct, 0, 90, s.relistDiscountPct);
   // Stored settings carry autoRelistSince; the settings API strips it from requests (server-managed).
   if ('autoRelistSince' in i) s.autoRelistSince = num(i.autoRelistSince, 0, 1e15, s.autoRelistSince);

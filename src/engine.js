@@ -236,6 +236,24 @@ class Engine {
       .run(ev.eligible ? 1 : 0, coll.prefix);
     this.scannedThisRun++;
     if (ev.eligible) log(this.accountId, 'info', `Found target ${name} worth $${(ev.cents / 100).toFixed(2)} (owner ${ev.ownerName || ev.ownerId})`);
+    if (settings.saveCatalogOwners) await this._saveCatalogOwner(gift, ev);
+  }
+
+  /**
+   * Save the owner Telegram shows on a gift's page to Username targets
+   * (source "catalog"). The user comes from TDLib's local cache, filled by
+   * getUpgradedGift, so this costs no extra username lookup. The Telegram id
+   * is saved too, so the owner counts as valid right away.
+   */
+  async _saveCatalogOwner(gift, ev) {
+    const uid = ev.ownerId;
+    if (!uid || uid === this.session.me?.id || gift.owner_address || gift.owner_id?._ !== 'messageSenderUser') return;
+    const user = await this.session.invoke({ _: 'getUser', user_id: uid }).catch(() => null);
+    const username = user?.type?._ === 'userTypeRegular' ? user.usernames?.active_usernames?.[0] : null;
+    if (!username) return;
+    const name = ev.ownerName || [user.first_name, user.last_name].filter(Boolean).join(' ');
+    db.prepare(`INSERT OR IGNORE INTO targets (account_id, username, tg_user_id, name, source, created_at)
+      VALUES (?, ?, ?, ?, 'catalog', ?)`).run(this.accountId, username.toLowerCase(), uid, name, Date.now());
   }
 
   _candidateSql(settings) {
