@@ -370,6 +370,17 @@ app.get('/api/offers', requireAuth, requirePerm('offers.view'), (req, res) => {
   res.json({ total, offers });
 });
 
+/** Send a failed offer again, right away, from the account that sent it. */
+app.post('/api/offers/:oid/resend', requireAuth, requirePerm('engine.control'), h(async (req, res) => {
+  const offer = db.prepare('SELECT account_id FROM offers WHERE id = ?').get(req.params.oid);
+  if (!offer) throw fail(404, 'Offer not found');
+  req.params.id = offer.account_id;
+  const acc = loadAccount(req, { control: true });
+  if (acc.auth_state !== 'authorized') throw fail(400, 'That Telegram account is not connected');
+  const updated = await manager.withSession(acc.id, () => manager.get(acc.id).engine.resendOffer(Number(req.params.oid), req.user.username));
+  res.json({ offer: updated });
+}));
+
 app.get('/api/logs', requireAuth, requirePerm('logs.view'), (req, res) => {
   const ids = scopeIds(req);
   const includeApp = can(req.user, 'users.manage') && (!req.query.account || req.query.account === 'all');

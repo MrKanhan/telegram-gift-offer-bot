@@ -421,32 +421,116 @@ class Engine {
 
     const durationSec = settings.offerDurationHours * 3600;
     const { lastInsertRowid: offerId } = insert.run({ ...base, status: 'sending', dry: 0, expires: Date.now() + durationSec * 1000 });
+    const err = await this._deliverOffer({
+      offerId, giftName: gift.name, ownerId, ownerName: ev.ownerName, cents: ev.cents,
+      price: settings.priceStars, durationSec, paidMessageStars, settings,
+    });
+    if (err && floodSeconds(err)) return;
+    this._scheduleNext(settings);
+    this._set('idle', `Next offer around ${new Date(this.nextSendAt).toLocaleTimeString()}`);
+  }
+
+  /**
+   * Send the offer for a row already in 'sending' state and record the result.
+   * Returns null when Telegram accepted it, else the error.
+   */
+  async _deliverOffer({ offerId, giftName, ownerId, ownerName, cents, price, durationSec, paidMessageStars, settings, prefix = '' }) {
+    const s = this.session;
     const balanceBefore = s.balance;
     try {
       await s.invoke({
         _: 'sendGiftPurchaseOffer',
         owner_id: { _: 'messageSenderUser', user_id: ownerId },
-        gift_name: gift.name,
-        price: { _: 'giftResalePriceStar', star_count: settings.priceStars },
+        gift_name: giftName,
+        price: { _: 'giftResalePriceStar', star_count: price },
         duration: durationSec,
         paid_message_star_count: paidMessageStars,
       });
       db.prepare("UPDATE offers SET status = 'pending' WHERE id = ?").run(offerId);
-      log(this.accountId, 'info', `Offered ${settings.priceStars} Stars for ${gift.name} ($${(ev.cents / 100).toFixed(2)}) to ${ev.ownerName || ownerId}`);
+      log(this.accountId, 'info', `${prefix}Offered ${price} Stars for ${giftName} ($${(cents / 100).toFixed(2)}) to ${ownerName || ownerId}`);
       this._detectEscrow(balanceBefore, settings).catch(() => {});
+      return null;
     } catch (e) {
       const msg = e.message || String(e);
       db.prepare("UPDATE offers SET status = 'failed', error = ?, resolved_at = ? WHERE id = ?").run(msg, Date.now(), offerId);
       if (PERMANENT_ERRORS.test(msg)) {
         db.prepare('INSERT OR REPLACE INTO blocked_gifts (account_id, gift_name, reason, created_at) VALUES (?, ?, ?, ?)')
-          .run(this.accountId, gift.name, msg, Date.now());
+          .run(this.accountId, giftName, msg, Date.now());
       }
       if (/BALANCE_TOO_LOW|not enough/i.test(msg)) this.nextSendAt = Date.now() + 5 * 60e3;
-      log(this.accountId, 'warn', `Offer for ${gift.name} failed: ${msg}`);
-      if (floodSeconds(e)) return;
+      log(this.accountId, 'warn', `${prefix}Offer for ${giftName} failed: ${msg}`);
+      return e;
     }
-    this._scheduleNext(settings);
-    this._set('idle', `Next offer around ${new Date(this.nextSendAt).toLocaleTimeString()}`);
+  }
+
+  /**
+   * Send a failed offer again, now. The gift is re-checked first; the same row
+   * is reused, so on success it shows as pending. Throws errors with .status.
+   */
+  async resendOffer(offerId, byUser = '') {
+    const s = this.session;
+    const fail = (status, message) => Object.assign(new Error(message), { status });
+    const offer = db.prepare('SELECT * FROM offers WHERE id = ? AND account_id = ?').get(offerId, this.accountId);
+    if (!offer) throw fail(404, 'Offer not found');
+    if (offer.status !== 'failed' || offer.dry_run) throw fail(400, 'Only failed offers can be resent');
+    if (s.flooded) throw fail(429, `Telegram rate limit: try again after ${new Date(s.floodUntil).toLocaleTimeString()}`);
+    const open = db.prepare("SELECT 1 FROM offers WHERE account_id = ? AND gift_name = ? AND status IN ('pending','sending') AND dry_run = 0")
+      .get(this.accountId, offer.gift_name);
+    if (open) throw fail(409, `There is already an open offer for ${offer.gift_name}`);
+
+    const settings = this.settings();
+    const price = offer.price_stars;
+    const minPrice = s.options?.gift_resale_star_count_min;
+    if (minPrice && price < minPrice) throw fail(400, `Telegram's minimum offer is ${minPrice} Stars; this offer was ${price}`);
+    await s.refreshBalance().catch(() => {});
+    const b = this.budget(settings);
+    if (b.available < price) throw fail(400, `Need ${price} Stars, ${b.available} available (${b.balance} balance, ${b.reserved} reserved for pending offers)`);
+
+    // Re-check the gift: it may have changed hands, been listed or burned.
+    const tgError = (e) => {
+      const secs = floodSeconds(e);
+      return fail(secs ? 429 : 400, secs ? `Telegram rate limit: try again in ${secs}s` : `Could not check ${offer.gift_name}: ${e.message}`);
+    };
+    let gift; let via = null;
+    try {
+      gift = await s.invoke({ _: 'getUpgradedGift', name: offer.gift_name });
+      if (!gift.owner_id) { // owner hidden from lookups: read it from the owner's profile
+        const { gifts } = await profileGifts(s, offer.owner_tg_id);
+        gift = gifts.find((x) => x.gift.name === offer.gift_name)?.gift;
+        via = 'profile';
+        if (!gift) throw fail(400, `${offer.gift_name} is no longer on the owner's profile`);
+      }
+    } catch (e) { throw e.status ? e : tgError(e); }
+    const ev = evaluateGift(gift, settings, s.me?.id, offer.owner_tg_id);
+    if (!ev.ownerName) ev.ownerName = offer.owner_name || '';
+    saveGift(gift, ev, via);
+    if (ev.ownerId !== offer.owner_tg_id) throw fail(400, `${offer.gift_name} now belongs to someone else`);
+    // Value filters don't apply to a manual resend; everything else that stops an offer does.
+    if (!ev.eligible && !/^value |^no value data$/.test(ev.reason)) throw fail(400, `Can't resend: ${offer.gift_name} is ${ev.reason}`);
+
+    let paidMessageStars = 0;
+    try {
+      const full = await s.invoke({ _: 'getUserFullInfo', user_id: ev.ownerId });
+      paidMessageStars = Number(full.outgoing_paid_message_star_count || 0);
+    } catch (e) {
+      if (floodSeconds(e)) throw tgError(e);
+    }
+    if (paidMessageStars > 0 && settings.skipPaidMessageUsers) {
+      throw fail(400, `The owner charges ${paidMessageStars} Stars per message, and this account's settings skip such users`);
+    }
+
+    const durationSec = settings.offerDurationHours * 3600;
+    const now = Date.now();
+    db.prepare(`UPDATE offers SET status = 'sending', error = NULL, resolved_at = NULL, sent_at = ?, expires_at = ?,
+        owner_name = ?, star_usd_rate = ?, value_cents_offer = ? WHERE id = ?`)
+      .run(now, now + durationSec * 1000, ev.ownerName, settings.starUsdRate, ev.cents, offer.id);
+    const err = await this._deliverOffer({
+      offerId: offer.id, giftName: offer.gift_name, ownerId: ev.ownerId, ownerName: ev.ownerName, cents: ev.cents,
+      price, durationSec, paidMessageStars, settings, prefix: byUser ? `[resent by ${byUser}] ` : '[resent] ',
+    });
+    if (err) throw fail(floodSeconds(err) ? 429 : 400, `Telegram refused the offer: ${err.message || err}`);
+    db.prepare('DELETE FROM blocked_gifts WHERE account_id = ? AND gift_name = ?').run(this.accountId, offer.gift_name);
+    return db.prepare('SELECT * FROM offers WHERE id = ?').get(offer.id);
   }
 
   /** Learn whether Telegram holds the Stars while an offer is open. */

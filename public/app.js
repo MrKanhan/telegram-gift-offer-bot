@@ -546,6 +546,8 @@ async function renderOffers(view, isRefresh) {
   if (r.total && o.offset >= r.total) { o.offset = Math.max(0, (Math.ceil(r.total / o.limit) - 1) * o.limit); return renderOffers(view, isRefresh); }
   const t = st.totals;
   const counts = { all: null, pending: t.pending, accepted: t.accepted, rejected: t.rejected, expired: t.expired, failed: t.failed, dry_run: null };
+  const controllable = new Set(S.accounts.filter((a) => a.access?.control).map((a) => a.id));
+  const canResend = (x) => x.status === 'failed' && !x.dry_run && has('engine.control') && controllable.has(x.account_id);
   const rows = r.offers.map((x) => {
     const val = x.value_cents_accept ?? x.value_cents_offer;
     const cost = Math.round(x.price_stars * x.star_usd_rate * 100);
@@ -563,12 +565,22 @@ async function renderOffers(view, isRefresh) {
         <div class="li-col opt"><div class="k">Value bought</div><div class="v">${x.status === 'accepted' ? usd(val) : '—'}</div></div>
         <div class="li-col"><div class="k">Est. profit</div><div class="v ${profit > 0 ? 'pos' : profit < 0 ? 'neg' : ''}">${profit == null ? '—' : usd(profit)}</div></div>
       </div>
-      <div class="li-side"><span class="li-time">${esc(shortTime(x.sent_at))}</span>${offerPill(x.status)}${profit != null ? `<span class="m-only small ${profit >= 0 ? 'pos' : 'neg'}">${profit >= 0 ? '+' : ''}${usd(profit)}</span>` : ''}</div>
+      <div class="li-side"><span class="li-time">${esc(shortTime(x.sent_at))}</span>${offerPill(x.status)}${canResend(x) ? `<button class="btn small" data-resend="${x.id}" title="Check the gift again and send the same offer">Resend</button>` : ''}${profit != null ? `<span class="m-only small ${profit >= 0 ? 'pos' : 'neg'}">${profit >= 0 ? '+' : ''}${usd(profit)}</span>` : ''}</div>
     </div>`;
   }).join('');
   const body = `<div class="list">${rows || emptyState('gift', o.q || o.status !== 'all' ? 'No offers match this filter.' : 'No offers yet. Start an engine to begin.')}</div>
     ${r.total ? pagerHtml(r.total, o.offset, o.limit) : ''}`;
-  if (isRefresh && $('#offers-body')) { $('#offers-body').innerHTML = body; bindPager($('#offers-body'), o, () => renderOffers(view, true)); return; }
+  const bindBody = () => {
+    bindPager($('#offers-body'), o, () => renderOffers(view, true));
+    $$('[data-resend]', $('#offers-body')).forEach((b) => b.addEventListener('click', run(async () => {
+      b.disabled = true; b.textContent = 'Sending…';
+      try {
+        await api(`/api/offers/${b.dataset.resend}/resend`, { method: 'POST', body: {} });
+        toast('Offer sent again');
+      } finally { renderOffers(view, true); }
+    })));
+  };
+  if (isRefresh && $('#offers-body')) { $('#offers-body').innerHTML = body; bindBody(); return; }
   view.innerHTML = `<div class="card flush">
     <div style="padding:12px 16px 0">
       <div class="tabs" role="tablist">${Object.keys(counts).map((s) => `<button class="tab ${s === o.status ? 'active' : ''}" data-status="${s}" role="tab">${s === 'all' ? 'All' : OFFER_STATUS[s][2]}${counts[s] ? `<span class="count">${int(counts[s])}</span>` : ''}</button>`).join('')}</div>
@@ -578,7 +590,7 @@ async function renderOffers(view, isRefresh) {
   $$('[data-status]', view).forEach((b) => b.addEventListener('click', () => { o.status = b.dataset.status; o.offset = 0; renderOffers(view); }));
   let deb;
   $('#of-q').addEventListener('input', (e) => { clearTimeout(deb); deb = setTimeout(() => { o.q = e.target.value; o.offset = 0; renderOffers(view, true); }, 300); });
-  bindPager($('#offers-body'), o, () => renderOffers(view, true));
+  bindBody();
 }
 
 // ------------------------------------------------------- username targets
