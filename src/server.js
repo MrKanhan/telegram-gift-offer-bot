@@ -531,11 +531,14 @@ app.post('/api/accounts/:id/targets/requeue', requireAuth, requirePerm('targets.
 app.delete('/api/accounts/:id/targets', requireAuth, requirePerm('targets.manage'), h(async (req, res) => {
   const acc = loadAccount(req, { control: true });
   const which = String(req.body.status || 'all');
-  if (which !== 'all' && !TARGET_STATUSES.includes(which)) throw fail(400, 'Unknown status');
+  // "invalid" = usernames Telegram reported as missing, or as not a person.
+  if (which !== 'all' && which !== 'invalid' && !TARGET_STATUSES.includes(which)) throw fail(400, 'Unknown status');
   const r = which === 'all'
     ? db.prepare('DELETE FROM targets WHERE account_id = ?').run(acc.id)
-    : db.prepare('DELETE FROM targets WHERE account_id = ? AND status = ?').run(acc.id, which);
-  log(acc.id, 'info', `${req.user.username} removed ${r.changes} username(s)${which === 'all' ? '' : ` with status ${which}`}`);
+    : which === 'invalid'
+      ? db.prepare("DELETE FROM targets WHERE account_id = ? AND status IN ('not_found', 'not_user')").run(acc.id)
+      : db.prepare('DELETE FROM targets WHERE account_id = ? AND status = ?').run(acc.id, which);
+  log(acc.id, 'info', `${req.user.username} removed ${r.changes} username(s)${which === 'all' ? '' : which === 'invalid' ? ' that were not found or not a person' : ` with status ${which}`}`);
   res.json({ removed: r.changes });
 }));
 

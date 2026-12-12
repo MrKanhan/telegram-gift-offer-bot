@@ -585,15 +585,15 @@ async function renderOffers(view, isRefresh) {
 /** Same rules as the server: one per line or comma separated, @ optional, t.me links allowed. */
 const USERNAME_RE = /^[a-z][a-z0-9_]{3,31}$/i;
 function parseUsernames(text) {
-  const seen = new Set(); let invalid = 0; let duplicates = 0;
+  const seen = new Set(); let invalid = 0; let duplicates = 0; const invalidSamples = [];
   for (let raw of String(text || '').split(/[\s,;]+/)) {
     raw = raw.trim().replace(/^(?:https?:\/\/)?(?:www\.)?(?:t|telegram)\.me\//i, '').replace(/^@+/, '').replace(/[/?#].*$/, '');
     if (!raw) continue;
-    if (!USERNAME_RE.test(raw)) { invalid++; continue; }
+    if (!USERNAME_RE.test(raw)) { invalid++; if (invalidSamples.length < 3) invalidSamples.push(raw); continue; }
     const u = raw.toLowerCase();
     if (seen.has(u)) duplicates++; else seen.add(u);
   }
-  return { count: seen.size, invalid, duplicates };
+  return { count: seen.size, invalid, duplicates, valid: [...seen], invalidSamples };
 }
 
 const TARGET_STATUS = {
@@ -624,6 +624,7 @@ async function renderTargets(view, isRefresh) {
   const r = await api(`/api/accounts/${a.id}/targets?status=${T.status}&q=${encodeURIComponent(T.q)}&limit=${T.limit}&offset=${T.offset}`);
   if (r.total && T.offset >= r.total) { T.offset = Math.max(0, (Math.ceil(r.total / T.limit) - 1) * T.limit); return renderTargets(view, isRefresh); }
   const c = r.counts;
+  S.targetsCounts = c; // read by "Remove invalid", which outlives the 10 s refreshes
   const manage = a.access.control && has('targets.manage');
   const checked = c.all - c.pending;
   const e = a.engine;
@@ -681,6 +682,7 @@ async function renderTargets(view, isRefresh) {
       <div class="row" style="margin-top:10px">
         <label class="btn" style="cursor:pointer">${icon('plus', 'sm')} Choose .txt file<input type="file" id="tg-file" accept=".txt,.csv,text/plain" hidden></label>
         <span class="muted small grow" id="tg-count">No usernames entered</span>
+        <button class="btn" id="tg-clean" disabled title="Remove badly formatted entries and duplicates from the box">${icon('check', 'sm')} Clean up</button>
         <button class="btn primary" id="tg-import" disabled>Import</button>
       </div>
       <div class="section-title" style="margin-top:16px">Get usernames from a public group</div>
@@ -699,6 +701,7 @@ async function renderTargets(view, isRefresh) {
           <div class="search">${icon('search', 'sm')}<input id="tg-q" placeholder="Search username or name" value="${esc(T.q)}" aria-label="Search usernames"></div>
           ${manage ? `<button class="btn small" data-requeue="no_gifts">${icon('refresh', 'sm')} Check "No gifts" again</button>
             <button class="btn small" data-requeue="error">${icon('refresh', 'sm')} Retry errors</button>
+            <button class="btn small" id="tg-remove-invalid" title="Delete usernames Telegram reported as not found, or as a bot, channel or group">Remove invalid</button>
             <button class="btn danger small" id="tg-remove">Remove this tab's usernames</button>` : ''}
         </div>
       </div>
@@ -713,7 +716,21 @@ async function renderTargets(view, isRefresh) {
       ? `${int(p.count)} username${p.count === 1 ? '' : 's'} found${p.duplicates ? ` · ${int(p.duplicates)} duplicates` : ''}${p.invalid ? ` · ${int(p.invalid)} invalid` : ''}`
       : (p.invalid ? `${int(p.invalid)} invalid entries, no usernames` : 'No usernames entered');
     $('#tg-import').disabled = !p.count;
+    $('#tg-clean').disabled = !(p.invalid || p.duplicates || (p.count && importText.trim() !== p.valid.join('\n')));
   };
+  const setBox = (text, label) => {
+    importText = text;
+    const box = $('#tg-text');
+    if (text.length <= 300000) { box.value = text; box.placeholder = '@username1\nusername2, username3'; }
+    else { box.value = ''; box.placeholder = label; }
+    showCount();
+  };
+  $('#tg-clean')?.addEventListener('click', () => {
+    const p = parseUsernames(importText);
+    setBox(p.valid.join('\n'), `${int(p.count)} usernames loaded`);
+    const removed = [p.invalid && `${int(p.invalid)} invalid${p.invalidSamples.length ? ` (e.g. ${p.invalidSamples.map((s) => `"${s}"`).join(', ')})` : ''}`, p.duplicates && `${int(p.duplicates)} duplicates`].filter(Boolean).join(' and ');
+    toast(removed ? `Removed ${removed}. ${int(p.count)} valid usernames left.` : `All ${int(p.count)} usernames are valid.`);
+  });
   $('#tg-text')?.addEventListener('input', (ev) => { importText = ev.target.value; showCount(); });
   $('#tg-file')?.addEventListener('change', async (ev) => {
     const file = ev.target.files[0];
@@ -733,11 +750,8 @@ async function renderTargets(view, isRefresh) {
     try {
       const res = await api(`/api/accounts/${a.id}/targets/from-group`, { method: 'POST', body: { group, limit: Number($('#tg-group-max').value) } });
       if (res.usernames.length) {
-        importText = [importText.trim(), res.usernames.join('\n')].filter(Boolean).join('\n');
-        const box = $('#tg-text');
-        if (importText.length <= 300000) box.value = importText;
-        else { box.value = ''; box.placeholder = `${int(parseUsernames(importText).count)} usernames loaded`; }
-        showCount();
+        const text = [importText.trim(), res.usernames.join('\n')].filter(Boolean).join('\n');
+        setBox(text, `${int(parseUsernames(text).count)} usernames loaded`);
       }
       const skipped = [res.bots && `${int(res.bots)} bots or deleted`, res.noUsername && `${int(res.noUsername)} without a username`].filter(Boolean).join(', ');
       toast(`${res.title}: read ${int(res.scanned)} of ${int(res.memberCount)} members, ${int(res.usernames.length)} usernames added to the box${skipped ? ` (${skipped} skipped)` : ''}. Click Import to save them.`);
@@ -763,6 +777,14 @@ async function renderTargets(view, isRefresh) {
     toast(`${int(res.requeued)} username(s) will be checked again`);
     renderTargets(view, true);
   })));
+  $('#tg-remove-invalid')?.addEventListener('click', run(async () => {
+    const n = (S.targetsCounts?.not_found || 0) + (S.targetsCounts?.not_user || 0);
+    if (!n) { toast('No invalid usernames yet. The engine marks them as it checks each username.'); return; }
+    if (!await confirmDlg('Remove invalid usernames', `Remove ${int(n)} username(s) that Telegram reported as not found, or as a bot, channel, group or deleted account?`, 'Remove', true)) return;
+    const res = await api(`/api/accounts/${a.id}/targets`, { method: 'DELETE', body: { status: 'invalid' } });
+    toast(`Removed ${int(res.removed)} invalid username(s)`);
+    renderTargets(view);
+  }));
   $('#tg-remove')?.addEventListener('click', run(async () => {
     const label = T.status === 'all' ? 'all usernames' : `the usernames marked "${TARGET_STATUS[T.status][2]}"`;
     if (!await confirmDlg('Remove usernames', `Remove ${label} from the list? Their check results are forgotten.`, 'Remove', true)) return;
