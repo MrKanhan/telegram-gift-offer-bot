@@ -431,12 +431,25 @@ function targetFilter(status, where, params) {
   if (status === 'valid') where.push(VALID_SQL);
   else if (TARGET_STATUSES.includes(status)) { where.push('t.status = ?'); params.push(status); }
 }
-/** Insert usernames into an account's list; returns how many were new. */
+/**
+ * Insert usernames into an account's list; returns how many were new. Each
+ * entry is a username, or { username, uid, name } when the Telegram id is
+ * known: then "Check on Telegram" and the engine skip the username lookup.
+ */
 function addTargets(accountId, usernames, source) {
-  const ins = db.prepare('INSERT OR IGNORE INTO targets (account_id, username, source, created_at) VALUES (?, ?, ?, ?)');
+  const ins = db.prepare('INSERT OR IGNORE INTO targets (account_id, username, tg_user_id, name, source, created_at) VALUES (?, ?, ?, ?, ?, ?)');
+  // Already in the list without an id: save the id, so its check skips the lookup too.
+  const fill = db.prepare("UPDATE targets SET tg_user_id = ?, name = COALESCE(name, ?) WHERE account_id = ? AND username = ? AND tg_user_id IS NULL AND status = 'pending'");
   const now = Date.now();
   let added = 0;
-  db.transaction(() => { for (const u of usernames) added += ins.run(accountId, u, source, now).changes; })();
+  db.transaction(() => {
+    for (const u of usernames) {
+      const t = typeof u === 'string' ? { username: u } : u;
+      const n = ins.run(accountId, t.username, t.uid ?? null, t.name ?? null, source, now).changes;
+      added += n;
+      if (!n && t.uid) fill.run(t.uid, t.name ?? null, accountId, t.username);
+    }
+  })();
   return added;
 }
 
@@ -584,7 +597,7 @@ app.post('/api/accounts/:id/targets/from-group', requireAuth, requirePerm('targe
 
     const myId = session.me?.id;
     const seen = new Set();
-    const usernames = [];
+    const people = [];
     let bots = 0; let noUsername = 0;
     for (const uid of ids) {
       if (uid === myId || seen.has(uid)) continue;
@@ -593,16 +606,17 @@ app.post('/api/accounts/:id/targets/from-group', requireAuth, requirePerm('targe
       if (!u || u.type?._ !== 'userTypeRegular') { bots++; continue; }
       const un = u.usernames?.active_usernames?.[0];
       if (!un) { noUsername++; continue; }
-      usernames.push(un.toLowerCase());
+      people.push({ username: un.toLowerCase(), uid, name: [u.first_name, u.last_name].filter(Boolean).join(' ') || null });
     }
-    return { title: chat.title + via, mode: used, memberCount: full.member_count, read, people: seen.size, bots, noUsername, usernames };
+    return { title: chat.title + via, mode: used, memberCount: full.member_count, read, people: seen.size, bots, noUsername, found: people };
   }, { waitMs: 60e3 });
 
   // Save straight into the list, tagged with the group they came from.
-  const added = addTargets(acc.id, result.usernames, `@${name}`);
+  const { found, ...summary } = result;
+  const added = addTargets(acc.id, found, `@${name}`);
   const what = result.mode === 'members' ? `${result.read} member(s)` : `${result.read} message(s) from ${result.people} people`;
-  log(acc.id, 'info', `${req.user.username} read ${what} in ${result.title} (@${name}): ${result.usernames.length} username(s) found, ${added} new saved to the list`);
-  res.json({ ...result, added, already: result.usernames.length - added });
+  log(acc.id, 'info', `${req.user.username} read ${what} in ${result.title} (@${name}): ${found.length} username(s) found, ${added} new saved to the list`);
+  res.json({ ...summary, found: found.length, added, already: found.length - added });
 }));
 
 app.post('/api/accounts/:id/targets/requeue', requireAuth, requirePerm('targets.manage'), h(async (req, res) => {

@@ -639,12 +639,17 @@ async function renderTargets(view, isRefresh) {
   const ck = r.check;
   if (ck && ck.status !== 'idle') {
     const deleted = ck.notFound + ck.notUser;
-    const stats = `${int(ck.checked)} of ${int(ck.total)} checked · <b>${int(ck.exist)}</b> exist · <b>${int(deleted)}</b> deleted (${int(ck.notFound)} not found, ${int(ck.notUser)} not a person)${ck.errors ? ` · ${int(ck.errors)} errors` : ''}${ck.cleared ? ` · ${int(ck.cleared)} known-invalid removed at start` : ''}`;
+    const left = Math.max(0, ck.total - ck.checked);
+    const eta = ck.running && ck.perMin && left ? ` · ≈ ${durationText((left / ck.perMin) * 60)} left` : '';
+    const stats = `${int(ck.checked)} of ${int(ck.total)} checked${ck.perMin ? ` · ${int(ck.perMin)}/min` : ''}${eta}${ck.workers ? ` · ${int(ck.workers)} at a time` : ''}<br>`
+      + `<b>${int(ck.gifts)}</b> with upgraded gifts (<b>${int(ck.matched)}</b> matching the filters) · ${int(ck.noGifts)} without gifts · <b>${int(deleted)}</b> deleted (${int(ck.notFound)} not found, ${int(ck.notUser)} not a person)${ck.errors ? ` · ${int(ck.errors)} errors` : ''}${ck.cleared ? ` · ${int(ck.cleared)} known-invalid removed at start` : ''}`
+      + (ck.giftsHidden ? `<br><b>Telegram shows this login no gifts on the canary profile</b>, so only usernames were checked (${int(ck.exist)} exist). Check again once gifts are visible.` : '');
     if (ck.running) banners.push(banner(ck.status === 'flood_wait' ? 'warn' : '', ck.status === 'flood_wait' ? 'clock' : 'refresh', `<b>Checking usernames on Telegram</b>: ${stats}<br><span class="small">${esc(ck.detail)}</span> ${manage ? `<button class="btn small" data-check-stop ${ck.stopping ? 'disabled' : ''}>Stop</button>` : ''}`));
     else banners.push(banner(ck.status === 'error' ? 'danger' : '', ck.status === 'error' ? 'warn' : 'check', `<b>Telegram check ${ck.status === 'done' ? 'finished' : ck.status === 'stopped' ? 'stopped' : 'failed'}</b>: ${stats}${ck.status === 'error' ? `<br>${esc(ck.detail)}` : ''}`));
   }
 
-  const perCheck = Math.max(1, Number(a.settings.scanDelaySec) || 8) * 1.1;
+  // Seconds per username: the running Telegram check's measured pace, else the engine's.
+  const perCheck = ck?.running && ck.perMin ? 60 / ck.perMin : Math.max(1, Number(a.settings.scanDelaySec) || 8) * 1.1;
   const head = `
     ${S.accounts.length > 1 ? `<div class="row" style="margin-bottom:12px"><select id="tg-acc" aria-label="Telegram account">${S.accounts.map((x) => `<option value="${x.id}" ${x.id === a.id ? 'selected' : ''}>${esc(x.label)}</option>`).join('')}</select></div>` : ''}
     ${banners.join('')}
@@ -711,7 +716,7 @@ async function renderTargets(view, isRefresh) {
           <div class="search">${icon('search', 'sm')}<input id="tg-q" placeholder="Search username or name" value="${esc(T.q)}" aria-label="Search usernames"></div>
           ${manage ? `<button class="btn small" data-requeue="no_gifts">${icon('refresh', 'sm')} Check "No gifts" again</button>
             <button class="btn small" data-requeue="error">${icon('refresh', 'sm')} Retry errors</button>
-            <button class="btn small primary" id="tg-check" title="Look up every unchecked username on Telegram and delete the ones that do not exist or are not a person">${icon('search', 'sm')} Check on Telegram</button>
+            <button class="btn small primary" id="tg-check" title="Check every unchecked username on Telegram, several at a time: read the gifts on each profile, and delete the ones that do not exist or are not a person">${icon('search', 'sm')} Check on Telegram</button>
             <button class="btn small" id="tg-remove-invalid" title="Delete usernames Telegram reported as not found, or as a bot, channel or group">Remove invalid</button>
             <a class="btn small" id="tg-export" href="#" download>Export .txt</a>
             <button class="btn danger small" id="tg-remove">Remove this tab's usernames</button>` : ''}
@@ -789,7 +794,7 @@ async function renderTargets(view, isRefresh) {
   })));
   $('#tg-check')?.addEventListener('click', run(async () => {
     if (S.targetsCheck?.running) { toast('A Telegram check is already running'); return; }
-    if (!await confirmDlg('Check usernames on Telegram', 'Look up every unchecked username on Telegram. Usernames that do not exist, and bots, channels, groups and deleted accounts, are deleted from the list. Telegram limits lookups, so a long list takes a while; it continues on its own until done or stopped.', 'Start check')) return;
+    if (!await confirmDlg('Check usernames on Telegram', `Check every unchecked username on Telegram, ${int(a.settings.checkWorkers || 6)} at a time (change it with Check speed in the account settings). For each person the gifts on their profile are read: gifts that match your filters become offer targets. Usernames that do not exist, and bots, channels, groups and deleted accounts, are deleted from the list. Usernames with a known Telegram id are checked fastest; Telegram limits how many new usernames can be looked up, and the check waits out those limits on its own.`, 'Start check')) return;
     await api(`/api/accounts/${a.id}/targets/check`, { method: 'POST', body: { action: 'start' } });
     toast('Telegram check started');
     renderTargets(view, true);
@@ -990,6 +995,7 @@ const SETTING_FIELDS = [
   ['starUsdRate', 'USD per Star', 'used for profit figures', 'number', 0.0001],
   ['valueUnitsPerUsd', 'Value units per USD', '100 = Telegram reports cents', 'number', 1],
   ['scanDelaySec', 'Lookup delay', 'seconds between gift lookups', 'number', 1],
+  ['checkWorkers', 'Check speed', '"Check on Telegram": usernames checked at once (1–20)', 'number', 1],
   ['minGapSec', 'Minimum gap', 'seconds between two offers', 'number', 1],
 ];
 

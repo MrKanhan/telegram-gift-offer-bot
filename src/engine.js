@@ -2,7 +2,10 @@
 const { db, log, getState, setState } = require('./db');
 const { normalizeSettings } = require('./config');
 const { floodSeconds } = require('./telegram');
-const { evaluateGift, saveGift, markGiftIneligible, syncCollections, profileGifts, starsFloor, sleep, jitter } = require('./gifts');
+const {
+  evaluateGift, saveGift, markGiftIneligible, syncCollections, profileGifts, starsFloor, sleep, jitter,
+  checkTarget, saveTargetResult, canaryShowsGifts,
+} = require('./gifts');
 
 const TICK_MS = 5000;
 const TRACK_EVERY_MS = 3 * 60e3;
@@ -597,48 +600,15 @@ class Engine {
     }
     if (!await this._canaryOk(settings)) return false;
     this._set('scanning', `Checking @${t.username}`);
-    const done = (f) => db.prepare(`UPDATE targets SET status = @status, tg_user_id = @uid, name = @name, upgraded = @upg,
-        eligible = @elig, error = @error, checked_at = @now WHERE id = @id`)
-      .run({ uid: null, name: null, upg: null, elig: null, error: null, ...f, id: t.id, now: Date.now() });
-
-    let chat;
-    // "Check on Telegram" already resolved this username: use the saved user id
-    // and skip the lookup, which Telegram limits tightly.
-    if (t.tg_user_id) {
-      const known = await s.invoke({ _: 'getUser', user_id: t.tg_user_id }).catch(() => null);
-      if (known) chat = { title: t.name || [known.first_name, known.last_name].filter(Boolean).join(' '), type: { _: 'chatTypePrivate', user_id: t.tg_user_id } };
-    }
-    if (!chat) {
-      try {
-        chat = await s.invoke({ _: 'searchPublicChat', username: t.username });
-      } catch (e) {
-        if (floodSeconds(e)) return false; // stays pending; the session waits out the limit
-        done({ status: /NOT_OCCUPIED|INVALID|not found/i.test(e.message) ? 'not_found' : 'error', error: e.message });
-        return true;
-      }
-    }
-    if (chat.type?._ !== 'chatTypePrivate') { done({ status: 'not_user', name: chat.title, error: 'A channel or group, not a person' }); return true; }
-    const userId = chat.type.user_id;
-    if (userId === s.me?.id) { done({ status: 'not_user', uid: userId, name: chat.title, error: 'This is your own account' }); return true; }
+    let r;
     try {
-      const user = await s.invoke({ _: 'getUser', user_id: userId });
-      if (user.type?._ !== 'userTypeRegular') { done({ status: 'not_user', uid: userId, name: chat.title, error: 'A bot or deleted account' }); return true; }
-      const { gifts } = await profileGifts(s, userId);
-      let elig = 0;
-      for (const { gift } of gifts) {
-        const ev = evaluateGift(gift, settings, s.me?.id, userId);
-        if (!ev.ownerName) ev.ownerName = chat.title;
-        saveGift(gift, ev, 'profile');
-        if (ev.eligible) {
-          elig++;
-          log(this.accountId, 'info', `Found target ${gift.name} worth $${(ev.cents / 100).toFixed(2)} on @${t.username}'s profile`);
-        }
-      }
-      done({ status: gifts.length ? 'gifts' : 'no_gifts', uid: userId, name: chat.title, upg: gifts.length, elig });
+      r = await checkTarget(s, t, settings);
     } catch (e) {
-      if (floodSeconds(e)) return false;
-      done({ status: 'error', uid: userId, name: chat.title, error: e.message });
+      if (floodSeconds(e)) return false; // stays pending; the session waits out the limit
+      throw e;
     }
+    for (const g of r.found || []) log(this.accountId, 'info', `Found target ${g.name} worth $${(g.cents / 100).toFixed(2)} on @${t.username}'s profile`);
+    saveTargetResult(t.id, r);
     return true;
   }
 
@@ -654,18 +624,11 @@ class Engine {
     let c = null;
     try { c = JSON.parse(getState(key) || 'null'); } catch { c = null; }
     if (!c || c.name !== name || Date.now() - c.at > 30 * 60e3) {
-      const s = this.session;
       try {
-        const chat = await s.invoke({ _: 'searchPublicChat', username: name });
-        if (chat.type?._ !== 'chatTypePrivate') throw new Error('not a personal account');
-        const r = await s.invoke({
-          _: 'getReceivedGifts', owner_id: { _: 'messageSenderUser', user_id: chat.type.user_id },
-          collection_id: 0, offset: '', limit: 1,
-        });
-        c = { name, at: Date.now(), ok: Number(r.total_count) > 0, error: null };
+        c = { name, at: Date.now(), ...await canaryShowsGifts(this.session, name) };
       } catch (e) {
         if (floodSeconds(e)) return false;
-        c = { name, at: Date.now(), ok: false, error: e.message };
+        throw e;
       }
       setState(key, JSON.stringify(c));
       if (!c.ok) {

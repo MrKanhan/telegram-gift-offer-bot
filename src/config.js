@@ -35,6 +35,7 @@ const DEFAULT_SETTINGS = {
   valueUnitsPerUsd: 100,     // value_usd_amount units per 1 USD (100 = cents)
   collectionFloorMinUsd: 20, // only scan collections whose floor is >= this
   scanDelaySec: 8,           // base delay between gift lookups
+  checkWorkers: 6,           // "Check on Telegram": usernames checked at the same time
   minGapSec: 45,             // minimum gap between two offers
   skipPaidMessageUsers: true,
   discovery: 'targets',      // targets: check imported usernames' profiles · catalog: random gifts by name
@@ -90,6 +91,7 @@ function normalizeSettings(input = {}, base = DEFAULT_SETTINGS) {
   if ('valueUnitsPerUsd' in i) s.valueUnitsPerUsd = num(i.valueUnitsPerUsd, 1, 1e9, s.valueUnitsPerUsd);
   if ('collectionFloorMinUsd' in i) s.collectionFloorMinUsd = num(i.collectionFloorMinUsd, 0, 1e7, s.collectionFloorMinUsd);
   if ('scanDelaySec' in i) s.scanDelaySec = num(i.scanDelaySec, 1, 600, s.scanDelaySec);
+  if ('checkWorkers' in i) s.checkWorkers = Math.round(num(i.checkWorkers, 1, 20, s.checkWorkers));
   if ('minGapSec' in i) s.minGapSec = num(i.minGapSec, 5, 3600, s.minGapSec);
   if ('discovery' in i) s.discovery = ['targets', 'catalog'].includes(i.discovery) ? i.discovery : s.discovery;
   if ('canaryUsername' in i) {

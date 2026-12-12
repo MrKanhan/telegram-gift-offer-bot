@@ -77,6 +77,97 @@ async function profileGifts(session, userId, max = 300) {
   return { total, gifts: out };
 }
 
+/** Throw flood limits on, tagged with the step that hit them. */
+function rethrowFlood(e, stage) {
+  if (floodSeconds(e)) { e.stage = stage; throw e; }
+}
+
+/**
+ * Check one username target: find the user (skipping the lookup, which
+ * Telegram limits tightly, when the Telegram id is already known), then read
+ * the upgraded gifts on the profile and save each one; eligible ones become
+ * offer candidates. With gifts: false only the user is checked.
+ *
+ * Returns { result, userId, name, upgraded, eligible, found, error } where
+ * result is 'not_found' | 'not_user' | 'error' | 'exist' (gifts not read) |
+ * 'gifts' | 'no_gifts', and found lists the eligible gifts.
+ * Throws flood limits, with e.stage = 'resolve' (username lookup) or 'gifts'.
+ */
+async function checkTarget(session, t, settings, { gifts: readGifts = true } = {}) {
+  let chat = null;
+  if (t.tg_user_id) {
+    const known = await session.invoke({ _: 'getUser', user_id: t.tg_user_id }).catch((e) => { rethrowFlood(e, 'gifts'); return null; });
+    if (known) chat = { title: t.name || [known.first_name, known.last_name].filter(Boolean).join(' '), type: { _: 'chatTypePrivate', user_id: t.tg_user_id } };
+  }
+  if (!chat) {
+    try {
+      chat = await session.invoke({ _: 'searchPublicChat', username: t.username });
+    } catch (e) {
+      rethrowFlood(e, 'resolve');
+      if (/NOT_OCCUPIED|INVALID|not found/i.test(e.message || '')) return { result: 'not_found', error: e.message };
+      return { result: 'error', error: e.message };
+    }
+  }
+  if (chat.type?._ !== 'chatTypePrivate') return { result: 'not_user', name: chat.title, error: 'A channel or group, not a person' };
+  const userId = chat.type.user_id;
+  const name = chat.title;
+  if (userId === session.me?.id) return { result: 'not_user', userId, name, error: 'This is your own account' };
+  let user;
+  try {
+    user = await session.invoke({ _: 'getUser', user_id: userId });
+  } catch (e) {
+    rethrowFlood(e, 'gifts');
+    return { result: 'error', userId, name, error: e.message };
+  }
+  if (user.type?._ !== 'userTypeRegular') return { result: 'not_user', userId, name, error: 'A bot or deleted account' };
+  if (!readGifts) return { result: 'exist', userId, name };
+  let list;
+  try {
+    ({ gifts: list } = await profileGifts(session, userId));
+  } catch (e) {
+    rethrowFlood(e, 'gifts');
+    return { result: 'error', userId, name, error: e.message };
+  }
+  const found = [];
+  for (const { gift } of list) {
+    const ev = evaluateGift(gift, settings, session.me?.id, userId);
+    if (!ev.ownerName) ev.ownerName = name;
+    saveGift(gift, ev, 'profile');
+    if (ev.eligible) found.push({ name: gift.name, cents: ev.cents });
+  }
+  return { result: list.length ? 'gifts' : 'no_gifts', userId, name, upgraded: list.length, eligible: found.length, found };
+}
+
+/** Save a checkTarget() result on the target row (the engine keeps invalid usernames, marked). */
+function saveTargetResult(targetId, r) {
+  db.prepare(`UPDATE targets SET status = @status, tg_user_id = COALESCE(@uid, tg_user_id), name = COALESCE(@name, name), upgraded = @upg,
+      eligible = @elig, error = @error, checked_at = @now WHERE id = @id`)
+    .run({
+      status: r.result, uid: r.userId ?? null, name: r.name ?? null, upg: r.upgraded ?? null,
+      elig: r.eligible ?? null, error: r.error ?? null, id: targetId, now: Date.now(),
+    });
+}
+
+/**
+ * Canary: does Telegram show this login the gifts on a profile known to have
+ * some? While it does not (for example during the hold on a new login), every
+ * profile would wrongly look giftless. Returns { ok, error }; throws flood limits.
+ */
+async function canaryShowsGifts(session, username) {
+  try {
+    const chat = await session.invoke({ _: 'searchPublicChat', username });
+    if (chat.type?._ !== 'chatTypePrivate') throw new Error('not a personal account');
+    const r = await session.invoke({
+      _: 'getReceivedGifts', owner_id: { _: 'messageSenderUser', user_id: chat.type.user_id },
+      collection_id: 0, offset: '', limit: 1,
+    });
+    return { ok: Number(r.total_count) > 0, error: null };
+  } catch (e) {
+    if (floodSeconds(e)) throw e;
+    return { ok: false, error: e.message };
+  }
+}
+
 /**
  * Cheapest listing of a gift that can be bought with Stars. Listings that can
  * only be bought with TON are skipped: they are often far below the Stars
@@ -219,4 +310,5 @@ async function syncCollections(session, settings, { onlyStale = false, syncedBef
 module.exports = {
   evaluateGift, saveGift, markGiftIneligible, syncCollections, syncOneCollection,
   profileGifts, starsFloor, valueCents, prefixOf, sleep, jitter,
+  checkTarget, saveTargetResult, canaryShowsGifts,
 };
