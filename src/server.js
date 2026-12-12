@@ -10,7 +10,7 @@ const { db, log, DATA_DIR, setState } = require('./db');
 const { PERMISSIONS, ROLE_PRESETS, DEFAULT_SETTINGS, ALLOWED_DURATIONS_H, normalizeSettings, parseUsernames } = require('./config');
 const manager = require('./manager');
 const { TgSession } = require('./telegram');
-const { evaluateGift, saveGift, syncCollections, syncOneCollection } = require('./gifts');
+const { evaluateGift, saveGift, syncCollections, syncOneCollection, sleep } = require('./gifts');
 const { startOfDay } = require('./engine');
 
 // Passenger (cPanel) may hand over a socket path instead of a port number.
@@ -457,6 +457,64 @@ app.post('/api/accounts/:id/targets/import', requireAuth, requirePerm('targets.m
   const total = db.prepare('SELECT COUNT(*) AS n FROM targets WHERE account_id = ?').get(acc.id).n;
   log(acc.id, 'info', `${req.user.username} imported ${added} new username(s); ${valid.length - added} were already in the list, ${invalid.length} invalid`);
   res.json({ found: valid.length, added, already: valid.length - added, duplicates, invalid: invalid.length, invalidSamples: invalid.slice(0, 10), total });
+}));
+
+/**
+ * Read the member list of a public group and return the members' usernames.
+ * Nothing is saved: the dashboard puts them in the import box for review.
+ * Only public supergroups that show their member list work; Telegram itself
+ * caps how many members a non-admin can page through.
+ */
+const GROUP_PAGE = 200;
+app.post('/api/accounts/:id/targets/from-group', requireAuth, requirePerm('targets.manage'), h(async (req, res) => {
+  const acc = loadAccount(req, { control: true });
+  const raw = String(req.body.group || '').trim();
+  if (/(?:t|telegram)\.me\/(?:joinchat\/|\+)/i.test(raw) || raw.startsWith('+')) throw fail(400, 'That is a private invite link. Only public groups (t.me/name or @name) can be read.');
+  const name = raw.replace(/^(?:https?:\/\/)?(?:www\.)?(?:t|telegram)\.me\//i, '').replace(/^@+/, '').replace(/[/?#].*$/, '');
+  if (!/^[a-z][a-z0-9_]{3,31}$/i.test(name)) throw fail(400, 'Enter a public group link (t.me/groupname) or @groupname');
+  const max = Math.min(10000, Math.max(GROUP_PAGE, Math.round(Number(req.body.limit) || 2000)));
+
+  const result = await manager.withSession(acc.id, async (session) => {
+    if (session.flooded) throw fail(429, `Telegram rate limit: try again after ${new Date(session.floodUntil).toLocaleTimeString()}`);
+    const chat = await session.invoke({ _: 'searchPublicChat', username: name }).catch((e) => {
+      if (/USERNAME_NOT_OCCUPIED|USERNAME_INVALID|not found/i.test(e.message || '')) throw fail(404, `@${name} was not found`);
+      throw e;
+    });
+    if (chat.type?._ !== 'chatTypeSupergroup') throw fail(400, `@${name} is not a group (it is a ${chat.type?._ === 'chatTypePrivate' ? 'user or bot' : 'chat Telegram does not share members of'})`);
+    if (chat.type.is_channel) throw fail(400, `@${name} is a channel. Telegram shows channel subscribers only to its admins; use a group instead.`);
+    const sgId = chat.type.supergroup_id;
+    const full = await session.invoke({ _: 'getSupergroupFullInfo', supergroup_id: sgId });
+    if (!full.can_get_members || full.has_hidden_members) throw fail(400, `${chat.title} hides its member list, so it cannot be read`);
+
+    const myId = session.me?.id;
+    const seen = new Set();
+    const usernames = [];
+    let scanned = 0; let bots = 0; let noUsername = 0;
+    for (let offset = 0; offset < max; offset += GROUP_PAGE) {
+      const page = await session.invoke({
+        _: 'getSupergroupMembers', supergroup_id: sgId, filter: { _: 'supergroupMembersFilterRecent' },
+        offset, limit: Math.min(GROUP_PAGE, max - offset),
+      });
+      const members = page.members || [];
+      for (const m of members) {
+        const uid = m.member_id?._ === 'messageSenderUser' ? m.member_id.user_id : null;
+        if (!uid || uid === myId || seen.has(uid)) continue;
+        seen.add(uid);
+        scanned++;
+        const u = await session.invoke({ _: 'getUser', user_id: uid }).catch(() => null);
+        if (!u || u.type?._ !== 'userTypeRegular') { bots++; continue; }
+        const un = u.usernames?.active_usernames?.[0];
+        if (!un) { noUsername++; continue; }
+        usernames.push(un.toLowerCase());
+      }
+      if (members.length < GROUP_PAGE) break;
+      await sleep(800 + Math.round(Math.random() * 700)); // gentle paging, avoids flood limits
+    }
+    return { title: chat.title, memberCount: full.member_count, scanned, bots, noUsername, usernames };
+  }, { waitMs: 60e3 });
+
+  log(acc.id, 'info', `${req.user.username} read ${result.scanned} member(s) of ${result.title} (@${name}): ${result.usernames.length} username(s) found`);
+  res.json(result);
 }));
 
 app.post('/api/accounts/:id/targets/requeue', requireAuth, requirePerm('targets.manage'), h(async (req, res) => {

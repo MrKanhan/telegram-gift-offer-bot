@@ -683,6 +683,13 @@ async function renderTargets(view, isRefresh) {
         <span class="muted small grow" id="tg-count">No usernames entered</span>
         <button class="btn primary" id="tg-import" disabled>Import</button>
       </div>
+      <div class="section-title" style="margin-top:16px">Get usernames from a public group</div>
+      <p class="hint" style="margin:0 0 10px">Reads the member list of a public group and adds the members' usernames to the box above, so you can review them before you import. Bots, deleted accounts and members without a username are left out. Channels, private groups and groups that hide their members cannot be read, and Telegram caps how many members it shows.</p>
+      <div class="row">
+        <div class="search grow">${icon('user', 'sm')}<input id="tg-group" placeholder="t.me/groupname or @groupname" aria-label="Public group link or username"></div>
+        <select id="tg-group-max" aria-label="Members to read">${[[1000, 'Up to 1,000 members'], [2000, 'Up to 2,000 members'], [5000, 'Up to 5,000 members'], [10000, 'Up to 10,000 members']].map(([v, l]) => `<option value="${v}" ${v === 2000 ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <button class="btn" id="tg-group-go">${icon('search', 'sm')} Get members</button>
+      </div>
       <p class="hint" style="margin:10px 0 0">If every username comes back with <b>No gifts</b>, Telegram may still be hiding gifts from this login: new logins get a hold of about 7 days. Set a <b>Canary username</b> in the account settings so checks pause on their own, then use <b>Check "No gifts" again</b>.</p>
     </div>` : ''}
     <div class="card flush">
@@ -718,6 +725,28 @@ async function renderTargets(view, isRefresh) {
     showCount();
     ev.target.value = '';
   });
+  $('#tg-group-go')?.addEventListener('click', run(async () => {
+    const group = $('#tg-group').value.trim();
+    if (!group) { toast('Enter a public group link or @username', true); return; }
+    const btn = $('#tg-group-go');
+    btn.disabled = true; btn.textContent = 'Reading members…';
+    try {
+      const res = await api(`/api/accounts/${a.id}/targets/from-group`, { method: 'POST', body: { group, limit: Number($('#tg-group-max').value) } });
+      if (res.usernames.length) {
+        importText = [importText.trim(), res.usernames.join('\n')].filter(Boolean).join('\n');
+        const box = $('#tg-text');
+        if (importText.length <= 300000) box.value = importText;
+        else { box.value = ''; box.placeholder = `${int(parseUsernames(importText).count)} usernames loaded`; }
+        showCount();
+      }
+      const skipped = [res.bots && `${int(res.bots)} bots or deleted`, res.noUsername && `${int(res.noUsername)} without a username`].filter(Boolean).join(', ');
+      toast(`${res.title}: read ${int(res.scanned)} of ${int(res.memberCount)} members, ${int(res.usernames.length)} usernames added to the box${skipped ? ` (${skipped} skipped)` : ''}. Click Import to save them.`);
+      $('#tg-group').value = '';
+    } finally {
+      if ($('#tg-group-go')) { btn.disabled = false; btn.innerHTML = `${icon('search', 'sm')} Get members`; }
+    }
+  }));
+  $('#tg-group')?.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') $('#tg-group-go').click(); });
   $('#tg-import')?.addEventListener('click', run(async () => {
     $('#tg-import').disabled = true;
     try {
